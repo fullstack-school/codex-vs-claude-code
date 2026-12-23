@@ -1,0 +1,9 @@
+{
+  "name": "team-tasks-reference",
+  "private": true,
+  "type": "module",
+  "description": "A passing build of spec/APP.md, so CI proves the hidden suite. Its PGlite comes from the repo root.",
+  "scripts": {
+    "start": "node src/server.ts"
+  }
+}
