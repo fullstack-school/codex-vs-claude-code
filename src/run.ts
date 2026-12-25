@@ -70,10 +70,11 @@ const runId = `${agent}-${values.spec}-${effort}-${runArg}`;
 const maxRounds = Number(values.rounds);
 const budgetMs = Number(values.minutes) * 60_000;
 
-// #region prompts
+// #region prompt
 const FIRST = `Build the app described in SPEC.md in this folder. Nobody will answer questions: decide for yourself \
 and finish. Install what you need, run it, check it however you like, and stop when it's done. Afterwards a test \
 suite you can't see runs against \`npm install\` and \`npm start\` in this folder.`;
+// #endregion prompt
 
 const fixPrompt = (s: Score) =>
   `The hidden acceptance tests ran against \`npm start\` in this folder: ${s.passed} of ${s.total} passed. \
@@ -83,7 +84,6 @@ These failed, each with the first line of its failure:\n\n${s.tests
     .join(
       '\n',
     )}\n\nFix the app so it meets SPEC.md. Nobody will answer questions; stop when you're done.`;
-// #endregion prompts
 
 // The CLI's version, checked against the pin before anything runs.
 const versionOut = spawnSync(agent, ['--version'], { encoding: 'utf8' });
