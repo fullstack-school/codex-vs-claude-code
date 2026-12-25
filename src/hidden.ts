@@ -32,7 +32,7 @@ export function runHidden(appDir: string): Score {
     process.execPath,
     [
       '--test',
-      '--test-concurrency=1',
+      '--test-concurrency=4',
       `--test-reporter=${join(ROOT, 'src', 'reporter.ts')}`,
       ...files,
     ],

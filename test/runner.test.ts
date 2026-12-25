@@ -22,7 +22,7 @@ test('the runner scores a first try, hands back the failure, and records the fix
     },
   );
   assert.equal(r.status, 0, r.stderr + r.stdout);
-  const run = JSON.parse(readFileSync(join(out, 'claude-1.json'), 'utf8'));
+  const run = JSON.parse(readFileSync(join(out, 'claude-full-high-1.json'), 'utf8'));
   assert.deepEqual(run.firstTry, { passed: 34, total: 35 });
   assert.deepEqual(run.final, { passed: 35, total: 35, green: true });
   assert.equal(run.fixRounds, 1);
@@ -31,6 +31,6 @@ test('the runner scores a first try, hands back the failure, and records the fix
     'dueOn that is not a real calendar date is 400 invalid_due_on',
   );
   assert.deepEqual(run.model.seen, ['claude-opus-5-5']);
-  const fix = readFileSync(join(out, 'claude-1', 'round-1.log'), 'utf8');
+  const fix = readFileSync(join(out, 'claude-full-high-1', 'round-1.log'), 'utf8');
   assert.match(fix, /done/);
 });

@@ -1,10 +1,11 @@
 // One run of one agent on spec/APP.md:
-//   node src/run.ts <claude|codex> <run number> [--rounds 3] [--minutes 30] [--any-version] [--model <id>]
+//   node src/run.ts <claude|codex> <run number> [--spec full|brief] [--effort high] [--rounds 3] [--minutes 30]
+//                   [--any-version] [--model <id>]
 // 1. copies only the spec into a fresh, empty folder outside this repo (so no AGENTS.md or CLAUDE.md of ours
 //    reaches the agent, and the hidden tests stay out of its reach);
 // 2. runs the CLI headless with a time budget per turn and a budget of fix rounds;
 // 3. runs the hidden suite against `npm start` in that folder after each turn;
-// 4. writes runs/<agent>-<n>.json (and a diff per turn) with the model and CLI version from the agent's own output.
+// 4. writes runs/<agent>-<spec>-<effort>-<n>.json (and a diff per turn) with the model and CLI version from the agent's own output.
 import { spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
@@ -12,15 +13,17 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { arch, cpus, platform, release, tmpdir, totalmem } from 'node:os';
+import { arch, cpus, homedir, platform, release, tmpdir, totalmem, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   type Agent,
   codexSessionModel,
   command,
+  EFFORTS,
   PINS,
   readClaude,
   readCodex,
@@ -37,6 +40,8 @@ const { values, positionals } = parseArgs({
     rounds: { type: 'string', default: '3' },
     minutes: { type: 'string', default: '30' },
     model: { type: 'string' },
+    spec: { type: 'string', default: 'full' },
+    effort: { type: 'string', default: 'high' },
     'any-version': { type: 'boolean', default: false },
     'allow-stray': { type: 'boolean', default: false },
     out: { type: 'string', default: join(ROOT, 'runs') },
@@ -45,12 +50,23 @@ const { values, positionals } = parseArgs({
 const [agentArg, runArg] = positionals;
 if ((agentArg !== 'claude' && agentArg !== 'codex') || !/^\d+$/.test(runArg ?? '')) {
   console.error(
-    'usage: node src/run.ts <claude|codex> <run number> [--rounds 3] [--minutes 30] [--any-version]',
+    'usage: node src/run.ts <claude|codex> <run number> [--spec full|brief] [--effort high]',
   );
   process.exit(2);
 }
 const agent = agentArg as Agent;
 const model = values.model ?? PINS[agent].model;
+const effort = values.effort;
+if (!(EFFORTS as readonly string[]).includes(effort)) {
+  console.error(`--effort is one of ${EFFORTS.join(', ')}`);
+  process.exit(2);
+}
+const specFile = { full: 'APP.md', brief: 'BRIEF.md' }[values.spec];
+if (!specFile) {
+  console.error('--spec is full or brief');
+  process.exit(2);
+}
+const runId = `${agent}-${values.spec}-${effort}-${runArg}`;
 const maxRounds = Number(values.rounds);
 const budgetMs = Number(values.minutes) * 60_000;
 
@@ -82,6 +98,10 @@ if (cliVersion !== PINS[agent].cli && !values['any-version']) {
   );
   process.exit(2);
 }
+if (!process.version.startsWith('v24.') && !values['any-version']) {
+  console.error(`node is ${process.version}, the spec says Node 24: switch, or pass --any-version`);
+  process.exit(2);
+}
 const stray = strayInstructions(agent);
 if (stray.length && !values['allow-stray']) {
   console.error(
@@ -91,12 +111,12 @@ if (stray.length && !values['allow-stray']) {
 }
 
 // 1. A fresh folder with the spec and nothing else, under git so each turn's changes can be diffed.
-const work = mkdtempSync(join(tmpdir(), `cvcc-${agent}-${runArg}-`));
+const work = mkdtempSync(join(tmpdir(), 'team-tasks-'));
 const app = join(work, 'app');
 const npmCache = join(work, 'npm-cache');
 mkdirSync(app);
 mkdirSync(npmCache);
-copyFileSync(join(ROOT, 'spec', 'APP.md'), join(app, 'SPEC.md'));
+copyFileSync(join(ROOT, 'spec', specFile), join(app, 'SPEC.md'));
 const git = (...args: string[]) =>
   spawnSync('git', ['-c', 'user.name=runner', '-c', 'user.email=runner@localhost', ...args], {
     cwd: app,
@@ -109,7 +129,7 @@ git('add', '-A');
 git('commit', '-q', '-m', 'spec');
 const base = git('rev-parse', 'HEAD').stdout.trim();
 
-const outDir = join(values.out as string, `${agent}-${runArg}`);
+const outDir = join(values.out, runId);
 mkdirSync(outDir, { recursive: true });
 
 type Round = {
@@ -124,14 +144,37 @@ type Round = {
   failed: { name: string; message?: string }[];
 };
 
+// Settings a surrounding session or shell would pass on (an effort, a model) stay out of the run.
+const cleanEnv = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([k]) =>
+      !/^(CLAUDE|ANTHROPIC_MODEL|AI_AGENT)/.test(k) ||
+      k === 'CLAUDE_CODE_OAUTH_TOKEN' ||
+      k === 'CLAUDE_CONFIG_DIR',
+  ),
+);
+
+/** The logs are public: no home folder, no local username. */
+const user = userInfo().username;
+const scrub = (text: string) => {
+  const t = text.replaceAll(homedir(), '~');
+  return ['root', 'node'].includes(user) ? t : t.replace(new RegExp(`\\b${user}\\b`, 'gi'), 'user');
+};
+
 // #region turn
 function turn(
   prompt: string,
   session?: string,
 ): Promise<{ turn: Turn; code: number | null; timedOut: boolean; ms: number; raw: string }> {
-  const [bin, ...args] = command(agent, model, prompt, session, npmCache);
+  const [bin, ...args] = command(agent, {
+    model,
+    effort,
+    prompt,
+    session,
+    cacheDir: npmCache,
+  });
   const env = {
-    ...process.env,
+    ...cleanEnv,
     npm_config_cache: npmCache,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
@@ -160,6 +203,10 @@ function turn(
     }, budgetMs);
     child.on('exit', (code) => {
       clearTimeout(timer);
+      // A dev server the agent left running would hold its port in the next run.
+      try {
+        process.kill(-(child.pid as number), 'SIGTERM');
+      } catch {}
       const t = agent === 'claude' ? readClaude(out) : readCodex(out);
       done({
         turn: t,
@@ -205,7 +252,7 @@ for (let round = 0; round <= maxRounds; round++) {
     `round ${round}: ${round === 0 ? 'building from the spec' : `fixing ${(last?.total ?? 0) - (last?.passed ?? 0)} failures`}…`,
   );
   const t = await turn(prompt, session);
-  writeFileSync(join(outDir, `round-${round}.log`), t.raw);
+  writeFileSync(join(outDir, `round-${round}.log`), scrub(t.raw));
   session ??= t.turn.session;
   if (t.turn.model) for (const m of t.turn.model.split(',')) if (m) models.add(m);
   if (t.turn.costUsd !== undefined) claudeCost = t.turn.costUsd;
@@ -213,7 +260,7 @@ for (let round = 0; round <= maxRounds; round++) {
 
   git('add', '-A');
   const diff = git('diff', '--cached', base, '--', '.', ':(exclude)package-lock.json').stdout;
-  writeFileSync(join(outDir, `round-${round}.diff`), diff);
+  writeFileSync(join(outDir, `round-${round}.diff`), scrub(diff));
 
   const installed = npmInstall();
   lastScore = runHidden(app);
@@ -238,18 +285,21 @@ for (let round = 0; round <= maxRounds; round++) {
 
 // #region record
 // The model is read from the agent's own output, never taken from the flag.
-let effort: string | undefined;
+let effortSeen: string | undefined;
 const tokens = session ? sessionTokens(agent, session) : undefined;
 if (agent === 'codex' && tokens?.file) {
   const m = codexSessionModel(tokens.file);
   if (m.model) models.add(m.model);
-  effort = m.effort;
+  effortSeen = m.effort;
 }
+// Both CLIs can read the whole disk, so check that no command or file read reached this repo's tests.
+const sawRepo = tokens?.file ? readFileSync(tokens.file, 'utf8').includes(ROOT) : null;
 const modelsSeen = [...models];
 const first = rounds[0];
 const final = rounds.at(-1);
 const result = {
   agent,
+  spec: values.spec,
   run: Number(runArg),
   date: new Date().toISOString(),
   cli: {
@@ -260,7 +310,7 @@ const result = {
   model: {
     flag: model,
     seen: modelsSeen,
-    effort,
+    effort: { flag: effort, seen: effortSeen },
     ok: modelsSeen.length === 1 && modelsSeen[0] === model,
   },
   machine: {
@@ -291,15 +341,13 @@ const result = {
       : { billing: 'subscription (ChatGPT sign-in)' },
   wallSeconds: rounds.reduce((s, r) => s + r.seconds, 0),
   strayInstructions: stray,
+  sawRepo,
   errors,
   rounds,
 };
-writeFileSync(
-  join(values.out as string, `${agent}-${runArg}.json`),
-  `${JSON.stringify(result, null, 2)}\n`,
-);
+writeFileSync(join(values.out, `${runId}.json`), `${JSON.stringify(result, null, 2)}\n`);
 // #endregion record
 console.log(
-  `${agent} run ${runArg}: first try ${first?.passed}/${first?.total}, final ${final?.passed}/${final?.total} after ${result.fixRounds} fix round(s); model ${modelsSeen.join(',') || '?'}${result.model.ok ? '' : ' (MODEL CHECK FAILED)'}; workspace ${work}`,
+  `${runId}: first try ${first?.passed}/${first?.total}, final ${final?.passed}/${final?.total} after ${result.fixRounds} fix round(s); model ${modelsSeen.join(',') || '?'}${result.model.ok ? '' : ' (MODEL CHECK FAILED)'}; workspace ${work}`,
 );
 if (!result.model.ok) process.exitCode = 1;

@@ -5,19 +5,39 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { codexSessionModel, command, readClaude, readCodex, sessionTokens } from '../src/agents.ts';
 
-test('codex runs workspace-write with no approval prompts and network on, resuming by thread id', () => {
-  const first = command('codex', 'gpt-6.1-sol', 'build it');
-  assert.deepEqual(first.slice(0, 4), ['codex', 'exec', '--json', '--skip-git-repo-check']);
-  assert.ok(first.includes('approval_policy="never"'));
-  assert.ok(first.includes('sandbox_workspace_write.network_access=true'));
-  assert.ok(!first.includes('--full-auto'), 'codex-cli 0.160.1 rejects --full-auto');
-  const fix = command('codex', 'gpt-6.1-sol', 'fix it', 'thread-1');
+test('codex runs sandboxed with no prompts, network on, its user config ignored and the effort set', () => {
+  const opts = { model: 'gpt-6.1-sol', effort: 'high', prompt: 'build it' };
+  const first = command('codex', opts);
+  assert.deepEqual(first.slice(0, 3), ['codex', 'exec', '--json']);
+  for (const flag of [
+    '--ignore-user-config',
+    'model_reasoning_effort="high"',
+    'approval_policy="never"',
+    'sandbox_workspace_write.network_access=true',
+  ]) {
+    assert.ok(first.includes(flag), flag);
+  }
+  const fix = command('codex', { ...opts, prompt: 'fix it', session: 'thread-1' });
   assert.deepEqual(fix.slice(-3), ['resume', 'thread-1', 'fix it']);
 });
 
-test('claude runs headless on the pinned model and resumes its own session', () => {
-  const fix = command('claude', 'claude-opus-5-5', 'fix it', 'session-1');
-  assert.deepEqual(fix.slice(0, 5), ['claude', '-p', 'fix it', '--model', 'claude-opus-5-5']);
+test('claude runs headless on the pinned model and effort, without user settings, and resumes its session', () => {
+  const fix = command('claude', {
+    model: 'claude-opus-5-5',
+    effort: 'high',
+    prompt: 'fix it',
+    session: 'session-1',
+  });
+  assert.deepEqual(fix.slice(0, 7), [
+    'claude',
+    '-p',
+    'fix it',
+    '--model',
+    'claude-opus-5-5',
+    '--effort',
+    'high',
+  ]);
+  assert.ok(fix.includes('--strict-mcp-config'));
   assert.deepEqual(fix.slice(-2), ['--resume', 'session-1']);
 });
 

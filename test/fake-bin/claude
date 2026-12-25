@@ -1,7 +1,7 @@
 #!/bin/sh
 # A stand-in for Claude Code in the runner's own test: "builds" the app by copying the reference, minus its
 # date check on the first turn, so the runner has one failing test to hand back in a fix round.
-if [ "$1" = "--version" ]; then echo "2.1.292 (Claude Code)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "2.1.358 (Claude Code)"; exit 0; fi
 here="$(cd "$(dirname "$0")/../.." && pwd)"
 cp -R "$here/reference/src" "$here/reference/db" .
 printf '{"type":"module","scripts":{"start":"node src/server.ts"},"dependencies":{"@electric-sql/pglite":"0.6.4"}}\n' > package.json

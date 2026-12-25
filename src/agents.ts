@@ -7,12 +7,13 @@ import { join } from 'node:path';
 // #region pins
 /** The versions and models the recorded runs used. `--any-version` lets a reader run newer ones. */
 export const PINS = {
-  claude: { cli: '2.1.292', model: 'claude-opus-5-5' },
+  claude: { cli: '2.1.358', model: 'claude-opus-5-5' },
   codex: { cli: '0.160.1', model: 'gpt-6.1-sol' },
 } as const;
 // #endregion pins
 
 export type Agent = keyof typeof PINS;
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
 
 export type Tokens = {
   input: number;
@@ -30,45 +31,48 @@ export const noTokens = (): Tokens => ({
 });
 
 // #region commands
-/** The command line for a first turn (no session yet) or a fix round (resuming the session). */
+/**
+ * The command line for a first turn, or a fix round when there is a session to resume. Both CLIs skip the
+ * user's own settings and MCP servers, so a run depends on the flags here and nothing else.
+ */
 export function command(
   agent: Agent,
-  model: string,
-  prompt: string,
-  session?: string,
-  cacheDir?: string,
+  opts: { model: string; effort: string; prompt: string; session?: string; cacheDir?: string },
 ): string[] {
+  const { model, effort, prompt, session, cacheDir } = opts;
   if (agent === 'claude') {
+    const flags = `--model ${model} --effort ${effort} --output-format json`.split(' ');
+    const clean = ['--setting-sources', 'project', '--strict-mcp-config'];
+    const resume = session ? ['--resume', session] : [];
     return [
       'claude',
       '-p',
       prompt,
-      '--model',
-      model,
-      '--output-format',
-      'json',
+      ...flags,
+      ...clean,
       '--permission-mode',
       'bypassPermissions',
-      ...(session ? ['--resume', session] : []),
+      ...resume,
     ];
   }
-  // codex-cli 0.160.1 has no --full-auto: workspace-write with no approval prompts is what it stood for,
-  // plus network, so the agent can npm install. Options go before `resume`.
+  // codex-cli 0.160.1 rejects --full-auto. Network is on so the agent can npm install.
+  const flags = ['--json', '--skip-git-repo-check', '--ignore-user-config', '-m', model];
+  const config = [
+    `model_reasoning_effort="${effort}"`,
+    'approval_policy="never"',
+    'sandbox_workspace_write.network_access=true',
+  ].flatMap((c) => ['-c', c]);
+  const dirs = cacheDir ? ['--add-dir', cacheDir] : [];
+  const resume = session ? ['resume', session] : [];
   return [
     'codex',
     'exec',
-    '--json',
-    '--skip-git-repo-check',
-    '-m',
-    model,
+    ...flags,
     '-s',
     'workspace-write',
-    '-c',
-    'approval_policy="never"',
-    '-c',
-    'sandbox_workspace_write.network_access=true',
-    ...(cacheDir ? ['--add-dir', cacheDir] : []),
-    ...(session ? ['resume', session] : []),
+    ...config,
+    ...dirs,
+    ...resume,
     prompt,
   ];
 }

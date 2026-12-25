@@ -9,7 +9,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "hidden": "node --test --test-concurrency=1 hidden/*.test.ts",
+    "hidden": "node --test --test-concurrency=4 hidden/*.test.ts",
     "agent": "node src/run.ts",
     "report": "node src/report.ts",
     "typecheck": "tsc --noEmit",

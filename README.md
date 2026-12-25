@@ -29,11 +29,12 @@ npm test
 To run an agent yourself, sign in to its CLI first (`claude` or `codex`), then:
 
 ```bash
-node src/run.ts codex 1     # or: node src/run.ts claude 1
-node src/report.ts          # one line per recorded run
+node src/run.ts codex 1 --spec full --effort high    # or: claude 1
+node src/run.ts codex 1 --spec brief --effort high
+node src/report.ts                                   # one line per recorded run
 ```
 
-The runner refuses a CLI version other than the pin unless you pass `--any-version`, and refuses to run when a global `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` would add instructions of yours (`--allow-stray` records them instead).
+The runner sets the model and reasoning effort and skips your own CLI settings and MCP servers. It refuses a CLI version other than the pin unless you pass `--any-version`, and refuses to run when a global `~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md` would add instructions of yours (`--allow-stray` records them instead).
 
 ## Use it in your project
 
@@ -43,7 +44,7 @@ Swap [spec/APP.md](spec/APP.md) for your own spec and [hidden/](hidden/) for you
 ```ts
 /** The versions and models the recorded runs used. `--any-version` lets a reader run newer ones. */
 export const PINS = {
-  claude: { cli: '2.1.292', model: 'claude-opus-5-5' },
+  claude: { cli: '2.1.358', model: 'claude-opus-5-5' },
   codex: { cli: '0.160.1', model: 'gpt-6.1-sol' },
 } as const;
 ```
@@ -53,8 +54,9 @@ export const PINS = {
 | File | What it does |
 |---|---|
 | [spec/APP.md](spec/APP.md) | The only thing an agent gets: a team task API with sign-up, sessions, projects, members and paged tasks on PGlite |
+| [spec/BRIEF.md](spec/BRIEF.md) | The same API and error codes, without the sentences that warn about an edge case (a signup race, an impossible date, a restart) |
 | [hidden/](hidden/) | The 35 tests, over HTTP against `npm start` on a free port and its own `DATA_DIR` |
-| [src/run.ts](src/run.ts) | One run: copy the spec, run the CLI, score, hand back the failures, up to 3 fix rounds, write `runs/<agent>-<n>.json` |
+| [src/run.ts](src/run.ts) | One run: copy the spec, run the CLI, score, hand back the failures, up to 3 fix rounds, write `runs/<agent>-<spec>-<effort>-<n>.json` |
 | [src/agents.ts](src/agents.ts) | Each CLI's command line, and how its own output gives the model, session and tokens |
 | [reference/](reference/) | A passing build of the spec, so CI proves the suite |
 
