@@ -2,6 +2,22 @@
   "name": "codex-vs-claude-code",
   "title": "Codex vs Claude Code on one app spec and a hidden test suite",
   "article": "https://fullstack.school/codex-vs-claude-code/",
-  "measured": { "on": "", "items": [] },
+  "measured": {
+    "on": "25 Dec 2026 · Codex CLI 0.160.1 (gpt-6.1-sol) on macOS, Apple M5 Max · Claude Code 2.1.358 (claude-opus-5-5) on Linux x86_64 · both at high effort, Node 24",
+    "items": [
+      {
+        "value": "6 of 6",
+        "label": "Claude Code runs passed all 35 hidden tests on the first try"
+      },
+      {
+        "value": "5 of 6",
+        "label": "Codex runs did; the sixth passed 34, then 35 after one fix round"
+      },
+      {
+        "value": "$0.37 vs $0.65",
+        "label": "median API list price per run, Codex vs Claude Code"
+      }
+    ]
+  },
   "tryInXano": false
 }

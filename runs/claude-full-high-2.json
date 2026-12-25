@@ -1,0 +1,71 @@
+{
+  "agent": "claude",
+  "spec": "full",
+  "run": 2,
+  "date": "2026-12-25T21:46:44.699Z",
+  "cli": {
+    "name": "Claude Code",
+    "version": "2.1.358",
+    "pinned": "2.1.358"
+  },
+  "model": {
+    "flag": "claude-opus-5-5",
+    "seen": [
+      "claude-opus-5-5"
+    ],
+    "effort": {
+      "flag": "high"
+    },
+    "ok": true
+  },
+  "machine": {
+    "platform": "linux",
+    "release": "6.12.68+",
+    "arch": "x64",
+    "cpus": 8,
+    "cpu": "AMD EPYC 7B13",
+    "memGb": 31,
+    "node": "v24.23.0"
+  },
+  "budget": {
+    "fixRounds": 3,
+    "minutesPerTurn": 30
+  },
+  "firstTry": {
+    "passed": 35,
+    "total": 35
+  },
+  "final": {
+    "passed": 35,
+    "total": 35,
+    "green": true
+  },
+  "fixRounds": 0,
+  "tokens": {
+    "input": 18,
+    "cachedInput": 235217,
+    "cacheWrite": 26921,
+    "output": 19153,
+    "reasoning": 0
+  },
+  "cost": {
+    "billing": "subscription",
+    "apiPriceEstimateUsd": 0.6455434000000001
+  },
+  "wallSeconds": 176,
+  "strayInstructions": [],
+  "sawRepo": false,
+  "errors": [],
+  "rounds": [
+    {
+      "round": 0,
+      "prompt": "spec",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 176,
+      "passed": 35,
+      "total": 35,
+      "failed": []
+    }
+  ]
+}

@@ -6,17 +6,21 @@ One app spec, built headless by Codex CLI and by Claude Code in empty folders, a
 
 <!-- run -->
 ```console
-$ npm run prove --silent
-accounts.test.ts     11 of 11
-projects.test.ts     7 of 7
-robustness.test.ts   5 of 5
-tasks.test.ts        12 of 12
-reference: 35 of 35 hidden tests pass
+$ node src/replay.ts codex-brief-high-1 0
+✖ 45 tasks come back in pages of 20, 20 and 5, each once, oldest first
+codex-brief-high-1, turn 0: 34 of 35 hidden tests pass
 ```
 
 ## What it shows
 
-The recorded runs and what they found are in the article, [Codex vs Claude Code on one app spec and a hidden test suite](https://fullstack.school/codex-vs-claude-code/). Each run in [runs/](runs/) holds the tests passed on the first try, the fix rounds to green, the tokens from the CLI's own session file, and the model and CLI version the agent reported.
+Each agent built the app six times at high effort: three from a spec that states every edge case, three from a brief one. Claude Code (claude-opus-5-5) passed all 35 tests on the first try in 6 of 6 runs, Codex (gpt-6.1-sol) in 5 of 6, with one fix round for the other. At API list prices the median run was $0.37 on Codex and $0.65 on Claude Code. The article explains the one failure and what each agent left behind: [Codex vs Claude Code on one app spec and a hidden test suite](https://fullstack.school/codex-vs-claude-code/).
+
+<!-- run -->
+```console
+$ node src/sort-bug.ts
+byAlias   1, 10, 11, 12, 13
+byColumn  1, 2, 3, 4, 5
+```
 
 ## Run it
 
@@ -58,6 +62,8 @@ export const PINS = {
 | [hidden/](hidden/) | The 35 tests, over HTTP against `npm start` on a free port and its own `DATA_DIR` |
 | [src/run.ts](src/run.ts) | One run: copy the spec, run the CLI, score, hand back the failures, up to 3 fix rounds, write `runs/<agent>-<spec>-<effort>-<n>.json` |
 | [src/agents.ts](src/agents.ts) | Each CLI's command line, and how its own output gives the model, session and tokens |
+| [src/replay.ts](src/replay.ts) | Rebuilds the app from a recorded run's diff and scores it again, with no agent |
+| [src/sort-bug.ts](src/sort-bug.ts) | The one bug the suite caught, on its own |
 | [reference/](reference/) | A passing build of the spec, so CI proves the suite |
 
 ## What the tests prove
@@ -68,6 +74,9 @@ export const PINS = {
 
 ## Limits
 
-One spec on one stack (Node and PGlite), a few runs per agent, and the versions pinned above. Wall time is recorded but not compared: the Codex runs and the Claude Code runs were made on different machines.
+- One small app on one stack, three runs per agent per spec, one model and effort each. A 6 of 6 against a 5 of 6 doesn't rank the agents.
+- The brief spec was added after Codex had passed the full one three times ([runs/first-batch/](runs/first-batch/)), before any Claude Code run.
+- Three Codex runs were redone, none for its score. Two were cut off when the machine slept. One had passed 35 of 35 but listed this repo's file names while looking for a browser; its replacement is the run that passed 34.
+- The Codex runs were on macOS and the Claude Code runs on Linux, so the wall times in the JSON files don't compare.
 
 MIT licence. Questions and corrections: [open an issue](https://github.com/fullstack-school/codex-vs-claude-code/issues).

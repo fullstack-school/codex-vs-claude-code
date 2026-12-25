@@ -16,7 +16,8 @@
     "lint": "biome check",
     "format": "biome check --write",
     "check": "npm run typecheck && npm run lint && npm test",
-    "prove": "node src/prove.ts"
+    "prove": "node src/prove.ts",
+    "replay": "node src/replay.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "0.6.4"
