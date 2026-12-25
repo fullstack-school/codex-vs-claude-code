@@ -1,0 +1,71 @@
+{
+  "agent": "codex",
+  "spec": "full",
+  "run": 2,
+  "date": "2026-12-25T16:01:38.442Z",
+  "cli": {
+    "name": "Codex CLI",
+    "version": "0.160.1",
+    "pinned": "0.160.1"
+  },
+  "model": {
+    "flag": "gpt-6.1-sol",
+    "seen": [
+      "gpt-6.1-sol"
+    ],
+    "effort": {
+      "flag": "high",
+      "seen": "high"
+    },
+    "ok": true
+  },
+  "machine": {
+    "platform": "darwin",
+    "release": "25.6.0",
+    "arch": "arm64",
+    "cpus": 18,
+    "cpu": "Apple M5 Max",
+    "memGb": 128,
+    "node": "v24.22.0"
+  },
+  "budget": {
+    "fixRounds": 3,
+    "minutesPerTurn": 30
+  },
+  "firstTry": {
+    "passed": 35,
+    "total": 35
+  },
+  "final": {
+    "passed": 35,
+    "total": 35,
+    "green": true
+  },
+  "fixRounds": 0,
+  "tokens": {
+    "input": 32039,
+    "cachedInput": 460353,
+    "cacheWrite": 0,
+    "output": 23451,
+    "reasoning": 3845
+  },
+  "cost": {
+    "billing": "subscription (ChatGPT sign-in)"
+  },
+  "wallSeconds": 512,
+  "strayInstructions": [],
+  "sawRepo": false,
+  "errors": [],
+  "rounds": [
+    {
+      "round": 0,
+      "prompt": "spec",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 512,
+      "passed": 35,
+      "total": 35,
+      "failed": []
+    }
+  ]
+}

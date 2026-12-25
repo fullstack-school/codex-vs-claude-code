@@ -1,0 +1,1194 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..26b1b4e
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,4 @@
++node_modules/
++data/
++.DS_Store
++coverage/
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..5949b4a
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,23 @@
++# Team tasks
++
++A local team task tracker with a Node.js API, a browser interface, and a persistent PostgreSQL database powered by PGlite.
++
++Requires Node.js 24 or newer.
++
++```sh
++npm install
++npm start
++```
++
++Open <http://127.0.0.1:3000>. Sign up, create a project, and add tasks. Project owners can add existing users by email; members can collaborate on tasks. Only the project owner or a task's creator can delete that task.
++
++The server uses `PORT` (default `3000`) and `DATA_DIR` (default `./data`). It listens on `127.0.0.1`. The SQL schema in `schema.sql` is applied idempotently at startup. Accounts, sessions, projects, memberships, tasks, and pagination cursors persist in `DATA_DIR`. Run one server per data directory.
++
++```sh
++PORT=4000 DATA_DIR=./my-data npm start
++npm test
++```
++
++The tests use temporary databases and check the API, access control, validation, pagination, and persistence across restarts. See `SPEC.md` for the API contract. Authenticated requests use `Authorization: Bearer <token>`; tokens come from `POST /api/login` and are invalidated individually by `POST /api/logout`.
++
++Passwords are salted and hashed with scrypt. Only hashes of session tokens are stored in the database. The browser keeps its session token in local storage so signing in survives a page refresh. The interface loads its assets locally and does not require a build step or external services.
+diff --git a/app.js b/app.js
+new file mode 100644
+index 0000000..69db9fa
+--- /dev/null
++++ b/app.js
+@@ -0,0 +1,295 @@
++import { createServer } from 'node:http';
++import { readFile } from 'node:fs/promises';
++import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, createHash } from 'node:crypto';
++import { promisify } from 'node:util';
++import { PGlite } from '@electric-sql/pglite';
++
++const scrypt = promisify(scryptCallback);
++const normalizeEmail = (email) => typeof email === 'string' ? email.trim().toLowerCase() : '';
++const tokenHash = (token) => createHash('sha256').update(token).digest('hex');
++const owns = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
++const taskColumns = `id, project_id AS "projectId", title, done,
++  to_char(due_on, 'YYYY-MM-DD') AS "dueOn", created_by AS "createdBy"`;
++
++class ApiError extends Error {
++  constructor(status, code) {
++    super(code);
++    this.status = status;
++    this.code = code;
++  }
++}
++
++function fail(status, code) {
++  throw new ApiError(status, code);
++}
++
++function validEmail(email) {
++  if (!email || email.length > 254) return false;
++  const parts = email.split('@');
++  return parts.length === 2 && parts[0].length > 0 && parts[1].includes('.');
++}
++
++function validDate(value) {
++  if (value === null) return true;
++  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
++  const [year, month, day] = value.split('-').map(Number);
++  if (year < 1 || month < 1 || month > 12 || day < 1) return false;
++  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
++  return day <= [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
++}
++
++function trimmedField(value, max, error) {
++  if (typeof value !== 'string' || !value.trim() || value.trim().length > max) fail(400, error);
++  return value.trim();
++}
++
++async function hashPassword(password) {
++  const salt = randomBytes(16).toString('hex');
++  const hash = await scrypt(password, salt, 64);
++  return `${salt}:${hash.toString('hex')}`;
++}
++
++async function checkPassword(password, stored) {
++  const [salt, hex] = stored.split(':');
++  const hash = await scrypt(password, salt, 64);
++  return timingSafeEqual(hash, Buffer.from(hex, 'hex'));
++}
++
++async function readBody(req) {
++  const chunks = [];
++  let size = 0;
++  for await (const chunk of req) {
++    size += chunk.length;
++    if (size > 1024 * 1024) fail(400, 'invalid_json');
++    chunks.push(chunk);
++  }
++  if (!size) return {};
++  try {
++    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
++  } catch {
++    fail(400, 'invalid_json');
++  }
++}
++
++function json(res, status, value) {
++  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
++  res.end(value === undefined ? undefined : JSON.stringify(value));
++}
++
++export async function createApplication({ dataDir = process.env.DATA_DIR || './data' } = {}) {
++  const db = new PGlite(dataDir);
++  try {
++    await db.exec(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
++  } catch (error) {
++    await db.close();
++    throw error;
++  }
++
++  const assets = new Map(await Promise.all([
++    ['/', 'index.html', 'text/html; charset=utf-8'],
++    ['/app.js', 'app.js', 'text/javascript; charset=utf-8'],
++    ['/styles.css', 'styles.css', 'text/css; charset=utf-8'],
++  ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(`./public/${file}`, import.meta.url)) }])));
++
++  async function authenticate(req) {
++    const match = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(req.headers.authorization || '');
++    if (!match) fail(401, 'unauthorized');
++    const hash = tokenHash(match[1]);
++    const { rows } = await db.query(`SELECT u.id, u.email FROM sessions s
++      JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1`, [hash]);
++    if (!rows[0]) fail(401, 'unauthorized');
++    return { ...rows[0], tokenHash: hash };
++  }
++
++  async function visibleProject(id, userId) {
++    const { rows } = await db.query(`SELECT p.id, p.name, p.owner_id AS "ownerId" FROM projects p
++      WHERE p.id = $1 AND (p.owner_id = $2 OR EXISTS (
++        SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = $2))`, [id, userId]);
++    if (!rows[0]) fail(404, 'not_found');
++    return rows[0];
++  }
++
++  async function visibleTask(id, userId) {
++    const { rows } = await db.query(`SELECT t.id, t.project_id AS "projectId", t.created_by AS "createdBy",
++      p.owner_id AS "ownerId" FROM tasks t JOIN projects p ON p.id = t.project_id
++      WHERE t.id = $1 AND (p.owner_id = $2 OR EXISTS (
++        SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = $2))`, [id, userId]);
++    if (!rows[0]) fail(404, 'not_found');
++    return rows[0];
++  }
++
++  const server = createServer(async (req, res) => {
++    res.setHeader('X-Content-Type-Options', 'nosniff');
++    res.setHeader('Referrer-Policy', 'same-origin');
++    try {
++      const url = new URL(req.url, 'http://localhost');
++      const path = url.pathname;
++      const method = req.method;
++      const asset = assets.get(path);
++      if (asset && (method === 'GET' || method === 'HEAD')) {
++        res.writeHead(200, { 'Content-Type': asset.type });
++        res.end(method === 'HEAD' ? undefined : asset.body);
++        return;
++      }
++      const parsed = await readBody(req);
++      const body = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
++
++      if (method === 'POST' && path === '/api/signup') {
++        const email = normalizeEmail(body.email);
++        if (!validEmail(email)) fail(400, 'invalid_email');
++        if (typeof body.password !== 'string' || body.password.length < 10 || body.password.length > 200) fail(400, 'invalid_password');
++        const passwordHash = await hashPassword(body.password);
++        const { rows } = await db.query(`INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)
++          ON CONFLICT (email) DO NOTHING RETURNING id, email`, [randomUUID(), email, passwordHash]);
++        if (!rows[0]) fail(409, 'email_taken');
++        return json(res, 201, rows[0]);
++      }
++
++      if (method === 'POST' && path === '/api/login') {
++        const email = normalizeEmail(body.email);
++        if (typeof body.password !== 'string' || body.password.length < 10 || body.password.length > 200) fail(401, 'invalid_credentials');
++        const { rows } = await db.query('SELECT id, password_hash FROM users WHERE email = $1', [email]);
++        if (!rows[0] || !await checkPassword(body.password, rows[0].password_hash)) fail(401, 'invalid_credentials');
++        const token = randomBytes(32).toString('base64url');
++        await db.query('INSERT INTO sessions (token_hash, user_id) VALUES ($1, $2)', [tokenHash(token), rows[0].id]);
++        return json(res, 200, { token });
++      }
++
++      const memberMatch = /^\/api\/projects\/([^/]+)\/members$/.exec(path);
++      const tasksMatch = /^\/api\/projects\/([^/]+)\/tasks$/.exec(path);
++      const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
++      const knownRoute = (method === 'POST' && path === '/api/logout') ||
++        (method === 'GET' && path === '/api/me') ||
++        (['GET', 'POST'].includes(method) && path === '/api/projects') ||
++        (method === 'POST' && memberMatch) ||
++        (['GET', 'POST'].includes(method) && tasksMatch) ||
++        (['PATCH', 'DELETE'].includes(method) && taskMatch);
++      if (!knownRoute) fail(404, 'not_found');
++      const user = await authenticate(req);
++
++      if (method === 'POST' && path === '/api/logout') {
++        await db.query('DELETE FROM sessions WHERE token_hash = $1', [user.tokenHash]);
++        return json(res, 204);
++      }
++      if (method === 'GET' && path === '/api/me') return json(res, 200, { id: user.id, email: user.email });
++
++      if (path === '/api/projects' && method === 'POST') {
++        const name = trimmedField(body.name, 100, 'invalid_name');
++        const { rows } = await db.query(`INSERT INTO projects (id, name, owner_id) VALUES ($1, $2, $3)
++          RETURNING id, name, owner_id AS "ownerId", 'owner' AS role`, [randomUUID(), name, user.id]);
++        return json(res, 201, rows[0]);
++      }
++      if (path === '/api/projects' && method === 'GET') {
++        const { rows } = await db.query(`SELECT p.id, p.name, p.owner_id AS "ownerId",
++          CASE WHEN p.owner_id = $1 THEN 'owner' ELSE 'member' END AS role
++          FROM projects p WHERE p.owner_id = $1 OR EXISTS (
++            SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = $1)
++          ORDER BY p.sequence ASC`, [user.id]);
++        return json(res, 200, { items: rows });
++      }
++
++      if (memberMatch) {
++        const project = await visibleProject(memberMatch[1], user.id);
++        if (project.ownerId !== user.id) fail(403, 'forbidden');
++        const { rows } = await db.query('SELECT id, email FROM users WHERE email = $1', [normalizeEmail(body.email)]);
++        const member = rows[0];
++        if (!member) fail(404, 'user_not_found');
++        if (member.id === project.ownerId) fail(409, 'already_member');
++        const added = await db.query(`INSERT INTO project_members (project_id, user_id) VALUES ($1, $2)
++          ON CONFLICT DO NOTHING RETURNING user_id`, [project.id, member.id]);
++        if (!added.rows.length) fail(409, 'already_member');
++        return json(res, 201, { userId: member.id, email: member.email, role: 'member' });
++      }
++
++      if (tasksMatch) {
++        const project = await visibleProject(tasksMatch[1], user.id);
++        if (method === 'POST') {
++          const title = trimmedField(body.title, 200, 'invalid_title');
++          const dueOn = owns(body, 'dueOn') ? body.dueOn : null;
++          if (!validDate(dueOn)) fail(400, 'invalid_due_on');
++          const { rows } = await db.query(`INSERT INTO tasks (id, project_id, title, due_on, created_by)
++            VALUES ($1, $2, $3, $4, $5) RETURNING ${taskColumns}`, [randomUUID(), project.id, title, dueOn, user.id]);
++          return json(res, 201, rows[0]);
++        }
++
++        const params = url.searchParams;
++        let done = null;
++        if (params.has('done')) {
++          if (params.getAll('done').length !== 1 || !['true', 'false'].includes(params.get('done'))) fail(400, 'invalid_done');
++          done = params.get('done') === 'true';
++        }
++        let limit = 20;
++        if (params.has('limit')) {
++          const value = params.get('limit');
++          if (params.getAll('limit').length !== 1 || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) fail(400, 'invalid_limit');
++          limit = Number(value);
++        }
++        let after = '0';
++        if (params.has('cursor')) {
++          if (params.getAll('cursor').length !== 1) fail(400, 'invalid_cursor');
++          const { rows } = await db.query(`SELECT after_sequence::text AS after FROM task_cursors
++            WHERE token = $1 AND project_id = $2 AND user_id = $3 AND done_filter IS NOT DISTINCT FROM $4::boolean`,
++          [params.get('cursor'), project.id, user.id, done]);
++          if (!rows[0]) fail(400, 'invalid_cursor');
++          after = rows[0].after;
++        }
++        // Sort by the underlying BIGINT, rather than the text output alias.
++        const { rows } = await db.query(`SELECT ${taskColumns}, sequence::text AS sequence FROM tasks
++          WHERE project_id = $1 AND sequence > $2::bigint AND ($3::boolean IS NULL OR done = $3)
++          ORDER BY tasks.sequence ASC LIMIT $4`, [project.id, after, done, limit + 1]);
++        let nextCursor = null;
++        const page = rows.slice(0, limit);
++        if (rows.length > limit) {
++          nextCursor = randomBytes(24).toString('base64url');
++          await db.query(`INSERT INTO task_cursors (token, project_id, user_id, done_filter, after_sequence)
++            VALUES ($1, $2, $3, $4, $5)`, [nextCursor, project.id, user.id, done, page.at(-1).sequence]);
++        }
++        return json(res, 200, {
++          items: page.map(({ sequence, ...task }) => task),
++          nextCursor,
++        });
++      }
++
++      if (taskMatch) {
++        const task = await visibleTask(taskMatch[1], user.id);
++        if (method === 'DELETE') {
++          if (user.id !== task.ownerId && user.id !== task.createdBy) fail(403, 'forbidden');
++          await db.query('DELETE FROM tasks WHERE id = $1', [task.id]);
++          return json(res, 204);
++        }
++        if (Object.keys(body).some((key) => !['title', 'done', 'dueOn'].includes(key))) fail(400, 'unknown_field');
++        const fields = [];
++        const values = [task.id];
++        if (owns(body, 'title')) {
++          values.push(trimmedField(body.title, 200, 'invalid_title'));
++          fields.push(`title = $${values.length}`);
++        }
++        if (owns(body, 'done')) {
++          if (typeof body.done !== 'boolean') fail(400, 'invalid_done');
++          values.push(body.done);
++          fields.push(`done = $${values.length}`);
++        }
++        if (owns(body, 'dueOn')) {
++          if (!validDate(body.dueOn)) fail(400, 'invalid_due_on');
++          values.push(body.dueOn);
++          fields.push(`due_on = $${values.length}`);
++        }
++        const statement = fields.length
++          ? `UPDATE tasks SET ${fields.join(', ')} WHERE id = $1 RETURNING ${taskColumns}`
++          : `SELECT ${taskColumns} FROM tasks WHERE id = $1`;
++        const { rows } = await db.query(statement, values);
++        return json(res, 200, rows[0]);
++      }
++    } catch (error) {
++      if (error instanceof ApiError) return json(res, error.status, { error: error.code });
++      console.error('Request failed:', error);
++      if (!res.headersSent) json(res, 500, { error: 'internal_error' });
++      else res.end();
++    }
++  });
++
++  return { server, db, async close() {
++    if (server.listening) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
++    await db.close();
++  } };
++}
+diff --git a/package.json b/package.json
+new file mode 100644
+index 0000000..7db2e09
+--- /dev/null
++++ b/package.json
+@@ -0,0 +1,15 @@
++{
++  "name": "team-tasks",
++  "version": "1.0.0",
++  "private": true,
++  "type": "module",
++  "description": "A small team task tracker with a persistent PGlite database.",
++  "engines": { "node": ">=24" },
++  "scripts": {
++    "start": "node server.js",
++    "test": "node --test"
++  },
++  "dependencies": {
++    "@electric-sql/pglite": "0.6.4"
++  }
++}
+diff --git a/public/app.js b/public/app.js
+new file mode 100644
+index 0000000..8cd69e0
+--- /dev/null
++++ b/public/app.js
+@@ -0,0 +1,294 @@
++const $ = (selector) => document.querySelector(selector);
++const state = { token: localStorage.getItem('team-tasks-token'), user: null, projects: [], project: null, tasks: [], cursor: null, filter: 'all', generation: 0, editing: null };
++let noticeTimer;
++
++const messages = {
++  invalid_email: 'Enter a valid email address.', invalid_password: 'Your password must have 10 to 200 characters.',
++  email_taken: 'That email already has an account. Try signing in.', invalid_credentials: 'The email or password is incorrect.',
++  unauthorized: 'Please sign in to continue.', invalid_name: 'Use a project name between 1 and 100 characters.',
++  invalid_title: 'Use a task title between 1 and 200 characters.', invalid_due_on: 'Choose a valid calendar date.',
++  user_not_found: 'No account found with that email. Ask your teammate to sign up first.',
++  already_member: 'That person already belongs to this project.', forbidden: 'You do not have permission to do that.',
++  not_found: 'This item could not be found.',
++};
++
++function notify(message, error = false) {
++  clearTimeout(noticeTimer);
++  const notice = $('#notice');
++  ($('dialog[open]') || document.body).append(notice);
++  notice.textContent = message;
++  notice.classList.toggle('error', error);
++  notice.setAttribute('role', error ? 'alert' : 'status');
++  notice.hidden = false;
++  noticeTimer = setTimeout(() => { notice.hidden = true; }, error ? 9000 : 4500);
++}
++
++function clearSession() {
++  state.token = null;
++  state.user = null;
++  state.project = null;
++  state.projects = [];
++  state.tasks = [];
++  state.generation++;
++  localStorage.removeItem('team-tasks-token');
++  document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
++  $('#workspace').hidden = true;
++  $('#auth-view').hidden = false;
++}
++
++async function api(path, { method = 'GET', body } = {}) {
++  const response = await fetch(`/api${path}`, {
++    method,
++    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}) },
++    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
++  });
++  const data = response.status === 204 ? null : await response.json();
++  if (!response.ok) {
++    if (data.error === 'unauthorized') clearSession();
++    throw new Error(messages[data.error] || 'Something went wrong. Please try again.');
++  }
++  return data;
++}
++
++function onAction(element, event, action) {
++  element.addEventListener(event, async (e) => {
++    e.preventDefault();
++    const button = event === 'submit' ? element.querySelector('[type="submit"]') : element;
++    if (button.disabled) return;
++    button.disabled = true;
++    try { await action(e); }
++    catch (error) { notify(error.message || 'Could not connect. Please try again.', true); }
++    finally { button.disabled = false; }
++  });
++}
++
++function authTab(signup) {
++  $('#signup-form').hidden = !signup;
++  $('#signin-form').hidden = signup;
++  $('#signup-tab').classList.toggle('active', signup);
++  $('#signin-tab').classList.toggle('active', !signup);
++  $('#signup-tab').setAttribute('aria-selected', String(signup));
++  $('#signin-tab').setAttribute('aria-selected', String(!signup));
++  $('#auth-heading').textContent = signup ? 'Start something together.' : 'Welcome back.';
++  $('#auth-subtitle').textContent = signup ? 'Create an account and make space for good work.' : 'Sign in to pick up where your team left off.';
++}
++$('#signin-tab').addEventListener('click', () => authTab(false));
++$('#signup-tab').addEventListener('click', () => authTab(true));
++
++for (const kind of ['signin', 'signup']) {
++  const form = $(`#${kind}-form`);
++  onAction(form, 'submit', async () => {
++    const body = { email: form.elements.email.value, password: form.elements.password.value };
++    if (kind === 'signup') await api('/signup', { method: 'POST', body });
++    const { token } = await api('/login', { method: 'POST', body });
++    state.token = token;
++    localStorage.setItem('team-tasks-token', token);
++    await enterWorkspace();
++    form.reset();
++  });
++}
++
++async function enterWorkspace() {
++  state.user = await api('/me');
++  $('#account-email').textContent = state.user.email;
++  $('#account-avatar').textContent = state.user.email.charAt(0).toUpperCase();
++  $('#auth-view').hidden = true;
++  $('#workspace').hidden = false;
++  await loadProjects();
++}
++
++function renderProjects() {
++  const list = $('#project-list');
++  list.replaceChildren();
++  for (const project of state.projects) {
++    const button = document.createElement('button');
++    button.type = 'button';
++    button.className = `project-link${state.project?.id === project.id ? ' active' : ''}`;
++    if (state.project?.id === project.id) button.setAttribute('aria-current', 'page');
++    const name = document.createElement('span');
++    name.textContent = project.name;
++    button.append(name);
++    onAction(button, 'click', async () => { await selectProject(project); });
++    list.append(button);
++  }
++}
++
++async function loadProjects(selectedId = state.project?.id) {
++  const { items } = await api('/projects');
++  state.projects = items;
++  const selected = items.find((project) => project.id === selectedId) || items[0];
++  $('#empty-workspace').hidden = Boolean(selected);
++  $('#project-view').hidden = !selected;
++  if (selected) await selectProject(selected);
++  else { state.project = null; renderProjects(); }
++}
++
++async function selectProject(project) {
++  state.project = project;
++  state.filter = 'all';
++  $('#project-title').textContent = project.name;
++  $('#breadcrumb').textContent = project.name;
++  $('#project-role').textContent = project.role;
++  $('#invite-button').hidden = project.role !== 'owner';
++  $('#task-form').reset();
++  updateFilters();
++  renderProjects();
++  await loadTasks();
++}
++
++function updateFilters() {
++  document.querySelectorAll('[data-filter]').forEach((button) => {
++    const selected = button.dataset.filter === state.filter;
++    button.classList.toggle('active', selected);
++    button.setAttribute('aria-selected', String(selected));
++  });
++}
++
++async function loadTasks(append = false) {
++  if (!state.project) return;
++  const generation = ++state.generation;
++  const projectId = state.project.id;
++  const params = new URLSearchParams({ limit: '20' });
++  if (state.filter !== 'all') params.set('done', state.filter);
++  if (append && state.cursor) params.set('cursor', state.cursor);
++  if (!append) {
++    state.tasks = [];
++    state.cursor = null;
++    $('#task-list').replaceChildren();
++    $('#empty-tasks').hidden = true;
++    $('#load-more').hidden = true;
++    $('#tasks-loading').hidden = false;
++  }
++  try {
++    const data = await api(`/projects/${projectId}/tasks?${params}`);
++    if (generation !== state.generation) return;
++    state.tasks = append ? [...state.tasks, ...data.items] : data.items;
++    state.cursor = data.nextCursor;
++    renderTasks();
++  } finally {
++    if (generation === state.generation) $('#tasks-loading').hidden = true;
++  }
++}
++
++function renderTasks() {
++  const list = $('#task-list');
++  list.replaceChildren();
++  for (const task of state.tasks) {
++    const row = document.createElement('div');
++    row.className = `task-row${task.done ? ' done' : ''}`;
++    const checkbox = document.createElement('input');
++    checkbox.type = 'checkbox';
++    checkbox.className = 'task-checkbox';
++    checkbox.checked = task.done;
++    checkbox.setAttribute('aria-label', `Mark ${task.title} ${task.done ? 'incomplete' : 'complete'}`);
++    checkbox.addEventListener('change', async () => {
++      checkbox.disabled = true;
++      try {
++        await api(`/tasks/${task.id}`, { method: 'PATCH', body: { done: checkbox.checked } });
++        await loadTasks();
++      } catch (error) { checkbox.checked = task.done; notify(error.message, true); }
++      finally { checkbox.disabled = false; }
++    });
++    const content = document.createElement('div');
++    content.className = 'task-content';
++    const title = document.createElement('span');
++    title.className = 'task-name';
++    title.textContent = task.title;
++    content.append(title);
++    if (task.dueOn) {
++      const due = document.createElement('time');
++      due.dateTime = task.dueOn;
++      due.className = 'task-date';
++      const today = new Date();
++      const localDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
++      due.classList.toggle('overdue', !task.done && task.dueOn < localDate);
++      due.textContent = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${task.dueOn}T00:00:00Z`));
++      due.title = `Due ${task.dueOn}`;
++      content.append(due);
++    }
++    const actions = document.createElement('div');
++    actions.className = 'task-actions';
++    const edit = document.createElement('button');
++    edit.type = 'button';
++    edit.className = 'task-action';
++    edit.textContent = 'Edit';
++    edit.setAttribute('aria-label', `Edit ${task.title}`);
++    edit.addEventListener('click', () => {
++      state.editing = task.id;
++      $('#edit-title').value = task.title;
++      $('#edit-due').value = task.dueOn || '';
++      $('#edit-dialog').showModal();
++    });
++    actions.append(edit);
++    if (state.project.role === 'owner' || task.createdBy === state.user.id) {
++      const remove = document.createElement('button');
++      remove.type = 'button';
++      remove.className = 'task-action delete';
++      remove.textContent = 'Delete';
++      remove.setAttribute('aria-label', `Delete ${task.title}`);
++      onAction(remove, 'click', async () => {
++        await api(`/tasks/${task.id}`, { method: 'DELETE' });
++        await loadTasks();
++        notify('Task deleted.');
++      });
++      actions.append(remove);
++    }
++    row.append(checkbox, content, actions);
++    list.append(row);
++  }
++  $('#task-count').textContent = `${state.tasks.length}${state.cursor ? '+' : ''} ${state.tasks.length === 1 ? 'task' : 'tasks'}`;
++  $('#empty-tasks').hidden = state.tasks.length > 0;
++  $('#empty-tasks-title').textContent = state.filter === 'true' ? 'Progress will feel good here.' : state.filter === 'false' ? 'A clear list. A fresh start.' : 'A little space for your next step.';
++  $('#empty-tasks-copy').textContent = state.filter === 'true' ? 'Tasks you complete will appear here.' : state.filter === 'false' ? 'No open tasks. Add a next step whenever you’re ready.' : 'Add your first task above and get things moving.';
++  $('#load-more').hidden = !state.cursor;
++}
++
++for (const button of document.querySelectorAll('[data-filter]')) {
++  onAction(button, 'click', async () => { state.filter = button.dataset.filter; updateFilters(); await loadTasks(); });
++}
++onAction($('#load-more'), 'click', async () => { await loadTasks(true); });
++onAction($('#logout-button'), 'click', async () => { await api('/logout', { method: 'POST' }); clearSession(); authTab(false); });
++
++for (const selector of ['#new-project-button', '#sidebar-new-project']) {
++  $(selector).addEventListener('click', () => { $('#project-dialog').showModal(); });
++}
++$('#invite-button').addEventListener('click', () => { $('#member-dialog').showModal(); });
++document.querySelectorAll('[data-close]').forEach((button) => {
++  button.addEventListener('click', () => { document.getElementById(button.dataset.close).close(); });
++});
++
++for (const selector of ['#project-form', '#first-project-form']) {
++  const form = $(selector);
++  onAction(form, 'submit', async () => {
++    const project = await api('/projects', { method: 'POST', body: { name: form.elements.name.value } });
++    $('#project-dialog').close();
++    form.reset();
++    await loadProjects(project.id);
++    notify('Your new project is ready.');
++  });
++}
++onAction($('#member-form'), 'submit', async () => {
++  const form = $('#member-form');
++  const member = await api(`/projects/${state.project.id}/members`, { method: 'POST', body: { email: form.elements.email.value } });
++  $('#member-dialog').close();
++  form.reset();
++  notify(`${member.email} can now collaborate on this project.`);
++});
++onAction($('#task-form'), 'submit', async () => {
++  const form = $('#task-form');
++  await api(`/projects/${state.project.id}/tasks`, { method: 'POST', body: { title: form.elements.title.value, dueOn: form.elements.dueOn.value || null } });
++  form.reset();
++  await loadTasks();
++  $('#task-title').focus();
++});
++onAction($('#edit-form'), 'submit', async () => {
++  const form = $('#edit-form');
++  await api(`/tasks/${state.editing}`, { method: 'PATCH', body: { title: form.elements.title.value, dueOn: form.elements.dueOn.value || null } });
++  $('#edit-dialog').close();
++  await loadTasks();
++  notify('Task updated.');
++});
++
++if (state.token) {
++  enterWorkspace().catch((error) => { clearSession(); notify(error.message, true); });
++}
+diff --git a/public/index.html b/public/index.html
+new file mode 100644
+index 0000000..e4f9fce
+--- /dev/null
++++ b/public/index.html
+@@ -0,0 +1,103 @@
++<!doctype html>
++<html lang="en">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <meta name="theme-color" content="#1e5345">
++  <meta name="description" content="A simple place for your team's projects, tasks, and next steps.">
++  <title>Team tasks</title>
++  <link rel="stylesheet" href="/styles.css">
++  <script type="module" src="/app.js"></script>
++</head>
++<body>
++  <div id="notice" class="notice" role="status" hidden></div>
++  <main id="auth-view" class="auth-layout">
++    <section class="auth-story">
++      <a class="brand" href="/" aria-label="Team tasks home"><span class="brand-icon" aria-hidden="true">✓</span> Team tasks</a>
++      <div class="story-copy">
++        <span class="eyebrow">A little structure. A lot of progress.</span>
++        <h1>Good work<br>starts together.</h1>
++        <p>A shared home for your projects and the small steps that move them forward.</p>
++        <div class="sample-card" aria-hidden="true">
++          <span class="sample-label">THE NEXT BIG THING</span>
++          <div class="sample-task"><span class="sample-check checked">✓</span> Bring the team together <span class="sample-avatar">T</span></div>
++          <div class="sample-task"><span class="sample-check checked">✓</span> Make a plan <span class="sample-avatar peach">M</span></div>
++          <div class="sample-task"><span class="sample-check"></span> Build something great <span class="sample-avatar purple">Y</span></div>
++          <div class="sample-progress"><span></span></div>
++          <span class="sample-footnote">One task at a time.</span>
++        </div>
++      </div>
++      <div class="story-footer">Less keeping track. More moving forward.</div>
++    </section>
++    <section class="auth-panel" aria-label="Your account">
++      <div class="auth-box">
++        <div class="tabs auth-tabs" role="tablist" aria-label="Account action">
++          <button id="signin-tab" role="tab" aria-selected="true" aria-controls="signin-form" class="active" type="button">Sign in</button>
++          <button id="signup-tab" role="tab" aria-selected="false" aria-controls="signup-form" type="button">Sign up</button>
++        </div>
++        <h2 id="auth-heading">Welcome back.</h2>
++        <p id="auth-subtitle" class="muted">Sign in to pick up where your team left off.</p>
++        <form id="signin-form" role="tabpanel" aria-labelledby="signin-tab">
++          <label for="signin-email">Email address</label>
++          <input id="signin-email" name="email" type="email" autocomplete="email" maxlength="254" placeholder="you@company.com" required>
++          <label for="signin-password">Password</label>
++          <input id="signin-password" name="password" type="password" autocomplete="current-password" maxlength="200" placeholder="Your password" required>
++          <button class="primary full" type="submit">Sign in</button>
++        </form>
++        <form id="signup-form" role="tabpanel" aria-labelledby="signup-tab" hidden>
++          <label for="signup-email">Email address</label>
++          <input id="signup-email" name="email" type="email" autocomplete="email" maxlength="254" placeholder="you@company.com" required>
++          <label for="signup-password">Password</label>
++          <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="10" maxlength="200" aria-describedby="password-help" placeholder="At least 10 characters" required>
++          <p id="password-help" class="field-help">Use between 10 and 200 characters.</p>
++          <button class="primary full" type="submit">Create account</button>
++        </form>
++        <p class="auth-note">Your projects, people, and priorities. All in one place.</p>
++      </div>
++    </section>
++  </main>
++
++  <div id="workspace" class="workspace" hidden>
++    <aside class="sidebar" aria-label="Workspace navigation">
++      <a class="brand" href="/"><span class="brand-icon" aria-hidden="true">✓</span> Team tasks</a>
++      <div class="workspace-label"><span class="workspace-mark" aria-hidden="true">W</span><div>Your workspace<small>A place to make progress</small></div></div>
++      <div class="sidebar-section"><span>PROJECTS</span><button class="icon-button" id="new-project-button" aria-label="Create a project" title="Create a project" type="button">+</button></div>
++      <nav id="project-list" class="project-list" aria-label="Projects"></nav>
++      <button id="sidebar-new-project" class="subtle-button" type="button">+ New project</button>
++      <div class="account"><span id="account-avatar" class="avatar" aria-hidden="true"></span><div class="account-details"><span id="account-email"></span><button id="logout-button" type="button">Sign out</button></div></div>
++    </aside>
++    <main class="workspace-main">
++      <header class="topbar"><span>Workspace <span class="breadcrumb-divider">/</span> <span id="breadcrumb">Your projects</span></span><span class="topbar-note">Make room for good work.</span></header>
++      <section id="empty-workspace" class="empty-workspace">
++        <span class="empty-icon" aria-hidden="true">▤</span>
++        <span class="eyebrow">YOUR NEXT CHAPTER</span>
++        <h1>Big ideas start with a project.</h1>
++        <p class="muted">Create a space for your team, add a few tasks,<br>and take the first step together.</p>
++        <form id="first-project-form" class="first-project-form">
++          <label class="sr-only" for="first-project-name">Project name</label>
++          <input id="first-project-name" name="name" maxlength="100" placeholder="Name your first project" required>
++          <button class="primary" type="submit">Create project</button>
++        </form>
++      </section>
++      <section id="project-view" class="project-view" hidden>
++        <div class="project-heading"><div><span class="eyebrow">A SHARED SPACE TO GET THINGS DONE</span><h1 id="project-title"></h1><p class="muted">A clear plan. A shared purpose. One task at a time.</p></div><button id="invite-button" class="secondary" type="button">+ Add teammate</button></div>
++        <div class="project-meta"><span id="project-role" class="badge"></span><span class="meta-separator">·</span><span>Team project</span></div>
++        <div class="tasks-toolbar"><div class="tabs" role="tablist" aria-label="Filter tasks"><button type="button" class="active" role="tab" aria-selected="true" data-filter="all">All tasks</button><button type="button" role="tab" aria-selected="false" data-filter="false">To do</button><button type="button" role="tab" aria-selected="false" data-filter="true">Completed</button></div><span id="task-count" class="muted"></span></div>
++        <form id="task-form" class="task-form">
++          <span class="add-task-icon" aria-hidden="true">+</span><label class="sr-only" for="task-title">Task title</label><input id="task-title" name="title" maxlength="200" placeholder="What needs to get done?" required>
++          <label class="sr-only" for="task-due">Due date</label><input id="task-due" class="date-input" name="dueOn" type="date" aria-label="Due date" min="0001-01-01" max="9999-12-31"><button class="primary" type="submit">Add task</button>
++        </form>
++        <div id="tasks-loading" class="task-empty" role="status" hidden>Loading tasks…</div>
++        <div id="task-list" class="task-list"></div>
++        <div id="empty-tasks" class="task-empty" hidden><span class="empty-task-icon" aria-hidden="true">✓</span><h2 id="empty-tasks-title">A little space for your next step.</h2><p id="empty-tasks-copy" class="muted">Add your first task above and get things moving.</p></div>
++        <button id="load-more" class="secondary load-more" type="button" hidden>Load more tasks</button>
++        <footer class="project-footer">Small steps add up to great things.</footer>
++      </section>
++    </main>
++  </div>
++
++  <dialog id="project-dialog"><form id="project-form"><div class="dialog-heading"><h2>Create a project</h2><button class="icon-button" type="button" data-close="project-dialog" aria-label="Close">×</button></div><p class="muted">Give your team's next idea a place to grow.</p><label for="project-name">Project name</label><input id="project-name" name="name" placeholder="e.g. Website launch" maxlength="100" required><div class="dialog-actions"><button class="secondary" type="button" data-close="project-dialog">Cancel</button><button class="primary" type="submit">Create project</button></div></form></dialog>
++  <dialog id="member-dialog"><form id="member-form"><div class="dialog-heading"><h2>Add a teammate</h2><button class="icon-button" type="button" data-close="member-dialog" aria-label="Close">×</button></div><p class="muted">Add someone who already has a Team tasks account.</p><label for="member-email">Email address</label><input id="member-email" name="email" type="email" placeholder="teammate@company.com" required><div class="dialog-actions"><button class="secondary" type="button" data-close="member-dialog">Cancel</button><button class="primary" type="submit">Add teammate</button></div></form></dialog>
++  <dialog id="edit-dialog"><form id="edit-form"><div class="dialog-heading"><h2>Edit task</h2><button class="icon-button" type="button" data-close="edit-dialog" aria-label="Close">×</button></div><label for="edit-title">Task title</label><input id="edit-title" name="title" maxlength="200" required><label for="edit-due">Due date <span class="muted">(optional)</span></label><input id="edit-due" name="dueOn" type="date" min="0001-01-01" max="9999-12-31"><div class="dialog-actions"><button class="secondary" type="button" data-close="edit-dialog">Cancel</button><button class="primary" type="submit">Save changes</button></div></form></dialog>
++</body>
++</html>
+diff --git a/public/styles.css b/public/styles.css
+new file mode 100644
+index 0000000..323fd36
+--- /dev/null
++++ b/public/styles.css
+@@ -0,0 +1 @@
++:root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#243b33;background:#fff;font-synthesis:none;font-size:16px;--green:#235b48;--muted:#728078;--line:#e6ebe7;--soft:#f6f8f5}*{box-sizing:border-box}body{margin:0}button,input{font:inherit}button{cursor:pointer}a{color:inherit;text-decoration:none}button,input,a{ -webkit-tap-highlight-color:transparent}button:disabled{cursor:wait;opacity:.6}[hidden]{display:none!important}button{border:0;background:none;color:inherit}input{width:100%;border:1px solid #dbe2dc;border-radius:7px;padding:12px 13px;background:#fff;color:#243b33;min-width:0}input::placeholder{color:#8b958e}input:focus{outline:2px solid #78a58d;outline-offset:2px}button:focus-visible,a:focus-visible{outline:3px solid #78a58d;outline-offset:3px}label{display:block;font-size:.875rem;font-weight:600;margin:23px 0 9px}.primary,.secondary{padding:11px 18px;border-radius:7px;font-size:.875rem;font-weight:600;white-space:nowrap;line-height:1.5}.primary{background:var(--green);color:white;border:1px solid var(--green)}.primary:hover{background:#194434}.secondary{border:1px solid #dbe2dc;background:#fff}.secondary:hover{background:var(--soft)}.full{width:100%;margin-top:25px}.muted{color:var(--muted);font-size:.9375rem;line-height:1.65}.brand{display:flex;align-items:center;gap:10px;font-size:1.25rem;font-weight:700;letter-spacing:-.6px;width:fit-content}.brand-icon{display:grid;place-items:center;background:var(--green);color:#fff;border-radius:9px;width:31px;height:31px;font-size:21px;font-weight:500}.eyebrow{font-size:.75rem;font-weight:600;letter-spacing:1.6px;color:#6e8677}.auth-layout{min-height:100vh;display:grid;grid-template-columns:1fr 1fr}.auth-story{display:flex;flex-direction:column;padding:42px 9%;background:#edf3ed}.story-copy{max-width:430px;margin:auto;padding:70px 0}.story-copy h1{font-weight:500;letter-spacing:-2.8px;font-size:clamp(2.5rem,4.4vw,4.1rem);line-height:1.12;margin:20px 0}.story-copy>p{color:#688071;max-width:345px;font-size:1.0625rem;line-height:1.7}.sample-card{background:white;border:1px solid #e0e9e1;border-radius:12px;padding:25px;margin-top:36px;box-shadow:0 10px 35px #315d3d08;transform:rotate(-2deg)}.sample-label{font-size:.6875rem;font-weight:600;letter-spacing:1.4px;color:#89958a}.sample-task{display:flex;gap:12px;align-items:center;font-size:.875rem;margin-top:22px}.sample-check{width:18px;height:18px;border:1.5px solid #d5dfd6;border-radius:5px;flex-shrink:0}.sample-check.checked{background:#e5eee6;border:0;display:grid;place-items:center;color:#52775b;font-size:12px}.sample-avatar{margin-left:auto;width:24px;height:24px;display:grid;place-items:center;border-radius:50%;background:#e2eadb;font-size:.625rem}.sample-avatar.peach{background:#f3e3d5}.sample-avatar.purple{background:#e9e3f2}.sample-progress{height:4px;background:#eef2ec;margin-top:28px;border-radius:5px}.sample-progress span{display:block;background:#86a989;width:66%;height:100%;border-radius:5px}.sample-footnote{display:block;margin-top:12px;color:#8a978b;font-size:.75rem}.story-footer{font-size:.8125rem;color:#819583;padding-bottom:2px}.auth-panel{display:grid;place-items:center;padding:60px 35px}.auth-box{width:100%;max-width:355px}.tabs{display:flex;gap:25px;align-items:center}.tabs button{padding:17px 1px;font-size:.875rem;color:#7c867e;border-bottom:2px solid transparent}.tabs button.active{color:var(--green);border-color:var(--green);font-weight:600}.auth-tabs{border-bottom:1px solid var(--line);margin-bottom:35px;gap:30px}.auth-box h2{font-size:1.875rem;font-weight:500;letter-spacing:-1px;margin:0 0 12px}.auth-box>.muted{margin-bottom:28px}.field-help{font-size:.8125rem;color:var(--muted);margin-bottom:0}.auth-note{color:#919a92;font-size:.75rem;line-height:1.7;text-align:center;margin-top:30px}.workspace{display:grid;grid-template-columns:255px 1fr;min-height:100vh}.sidebar{background:#f6f8f4;padding:30px 19px 20px;border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}.sidebar .brand{padding:0 10px}.workspace-label{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:23px 8px;margin-top:30px;display:flex;gap:10px;align-items:center;font-size:.875rem;font-weight:600}.workspace-mark{background:#e8ede3;border:1px solid #dce4d7;border-radius:7px;padding:7px 9px;font-size:.875rem}.workspace-label small{display:block;font-size:.6875rem;font-weight:400;color:#929c8e;margin-top:5px}.sidebar-section{display:flex;justify-content:space-between;align-items:center;padding:23px 9px 10px;font-size:.6875rem;letter-spacing:1.3px;color:#889482}.icon-button{width:30px;height:30px;display:grid;place-items:center;font-size:1.25rem;border-radius:5px;flex-shrink:0}.icon-button:hover{background:#e7eee5}.project-list{display:flex;flex-direction:column;gap:5px}.project-link{display:flex;gap:11px;align-items:center;padding:11px 12px;text-align:left;border-radius:6px;font-size:.875rem;min-width:0}.project-link span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.project-link::before{content:"";display:block;width:10px;height:10px;border:1.5px solid #9cafa0;border-radius:3px;flex-shrink:0}.project-link.active{background:#e6eee2;color:#2c6048;font-weight:600}.project-link:hover{background:#eaf0e6}.subtle-button{font-size:.8125rem;color:#778672;text-align:left;padding:15px 12px}.account{margin-top:auto;padding:30px 8px 0;display:flex;gap:10px;align-items:center}.avatar{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:#dce7d6;color:#507347;font-size:.875rem;flex-shrink:0}.account-details{overflow:hidden}.account-details>span{display:block;font-size:.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.account-details>button{padding:4px 0;color:#8a9585;font-size:.75rem}.workspace-main{min-width:0}.topbar{height:78px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 44px;font-size:.8125rem;color:#7a867d;gap:25px}.breadcrumb-divider{padding:0 12px;color:#bdc6bc}.topbar-note{font-size:.75rem;color:#99a294}.project-view{max-width:1200px;margin:auto;padding:46px 44px}.project-heading{display:flex;align-items:center;justify-content:space-between;gap:20px}.project-heading h1{font-size:2rem;font-weight:500;letter-spacing:-1px;margin:15px 0 8px;overflow-wrap:anywhere}.project-heading p{margin-top:0}.project-meta{display:flex;gap:12px;align-items:center;color:#87917f;font-size:.75rem;margin:17px 0 34px}.badge{padding:5px 9px;background:#eef3e9;color:#63805a;border-radius:5px;text-transform:capitalize}.meta-separator{color:#adb8a7}.tasks-toolbar{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);margin-bottom:22px}.tasks-toolbar .muted{font-size:.75rem}.task-form{display:flex;align-items:center;gap:12px;background:#fbfcfa;border:1px solid var(--line);border-radius:8px;padding:11px 12px;margin-bottom:15px}.task-form input{border:none;padding:8px 4px;background:transparent}.task-form .date-input{width:145px;color:#7c8874;font-size:.8125rem;flex-shrink:0}.add-task-icon{color:#8da080;font-size:1.4rem;padding-left:4px}.task-row{display:flex;align-items:center;gap:13px;padding:18px 10px;border-bottom:1px solid #edf0e9}.task-checkbox{width:18px;height:18px;margin:0;accent-color:var(--green);cursor:pointer;flex-shrink:0}.task-content{flex:1;min-width:0;display:flex;gap:12px;align-items:center}.task-name{font-size:.875rem;line-height:1.6;overflow-wrap:anywhere}.task-row.done .task-name{color:#8d9888;text-decoration:line-through}.task-date{font-size:.75rem;color:#85917d;white-space:nowrap;margin-left:auto;padding:4px 8px;border-radius:5px;background:#f4f6ef}.task-date.overdue{color:#a66047;background:#faf0eb}.task-actions{display:flex;gap:2px}.task-action{font-size:.75rem;color:#839079;padding:6px 7px;border-radius:5px}.task-action:hover{background:#f0f4eb;color:var(--green)}.task-action.delete:hover{color:#a44a3e;background:#faf0eb}.task-empty{text-align:center;padding:65px 15px}.empty-task-icon{display:inline-grid;place-items:center;width:43px;height:43px;border-radius:12px;border:1px solid #e5eadf;background:#f7f9f3;color:#88a174;font-size:1.25rem;margin-bottom:12px}.task-empty h2{font-size:1rem;font-weight:500;margin:10px 0}.task-empty p{font-size:.8125rem;margin:0}.project-footer{margin-top:45px;text-align:center;color:#9ba492;font-size:.75rem}.load-more{display:block;margin:25px auto}.empty-workspace{min-height:calc(100vh - 78px);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:45px 25px}.empty-icon{display:grid;place-items:center;width:65px;height:65px;border-radius:17px;background:#eef4e9;color:#79966b;font-size:2.5rem;margin-bottom:32px}.empty-workspace h1{font-weight:500;font-size:2rem;letter-spacing:-1px;max-width:450px;margin:19px 0 0}.first-project-form{display:flex;gap:10px;width:100%;max-width:470px;margin-top:17px}.notice{position:fixed;top:18px;left:50%;transform:translateX(-50%);max-width:min(90vw,560px);padding:14px 21px;background:#235b48;color:white;z-index:100;border-radius:8px;box-shadow:0 6px 30px #243b3320;font-size:.875rem;line-height:1.5}.notice.error{background:#924b3d}dialog{border:1px solid var(--line);border-radius:13px;padding:28px;width:min(440px,calc(100% - 32px));color:#243b33;box-shadow:0 20px 80px #183b3320}dialog::backdrop{background:#17382c50;backdrop-filter:blur(2px)}.dialog-heading{display:flex;align-items:center;justify-content:space-between;gap:15px}.dialog-heading h2{font-size:1.375rem;font-weight:500;margin:0}.dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:28px}dialog>.muted,dialog form>.muted{font-size:.875rem}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@media(min-width:1500px){.auth-story{padding-left:14%;padding-right:14%}.story-copy{max-width:480px}}@media(max-width:1000px){.workspace{grid-template-columns:225px 1fr}.sidebar{padding-left:12px;padding-right:12px}.project-view{padding:35px 25px}.topbar{padding:0 25px}.topbar-note{display:none}.task-form{gap:7px}.task-form .date-input{width:125px}.task-form .primary{padding-left:12px;padding-right:12px}.project-heading{align-items:flex-start}.project-heading>.secondary{margin-top:24px}.project-heading .eyebrow{font-size:.65rem}.task-content{display:block}.task-date{display:table;margin:5px 0 0}.task-row{align-items:flex-start}.task-checkbox{margin-top:4px}.task-actions{padding-top:0}}@media(max-width:700px){.auth-layout{display:block}.auth-story{padding:25px}.story-copy{padding:35px 0 15px;margin:0;max-width:100%}.story-copy h1{font-size:2.8rem;letter-spacing:-2px}.story-copy h1 br{display:none}.story-copy>p{font-size:.9375rem;max-width:400px}.sample-card,.story-footer{display:none}.auth-panel{padding:25px 25px 45px}.auth-box{max-width:100%}.auth-tabs{margin-bottom:25px}.workspace{display:block}.sidebar{padding:20px;border-right:0;border-bottom:1px solid var(--line)}.sidebar .brand{padding:0}.workspace-label{display:none}.sidebar-section{padding:20px 0 5px}.project-list{flex-direction:row;flex-wrap:wrap}.project-link{max-width:100%}.subtle-button{padding:10px 0 0}.account{position:absolute;right:20px;top:23px;padding:0;max-width:43%}.account-details>span{max-width:150px}.account .avatar{display:none}.topbar{height:55px;padding:0 22px}.project-view{padding:30px 20px}.project-heading{display:block}.project-heading>.secondary{margin-top:5px}.project-heading h1{font-size:1.75rem}.project-heading .eyebrow{font-size:.625rem}.project-heading p{font-size:.875rem}.project-meta{margin-bottom:20px}.tasks-toolbar .tabs{gap:20px}.task-form{flex-wrap:wrap;padding:10px}.task-form #task-title{width:calc(100% - 34px)}.task-form .date-input{flex:1;width:auto;margin-left:24px}.task-form>.primary{margin-left:auto}.task-row{padding-left:2px;padding-right:0;gap:10px}.task-actions{display:block}.task-action{display:block}.task-empty{padding:45px 8px}.first-project-form{flex-direction:column}.empty-workspace{min-height:55vh}.empty-workspace h1{font-size:1.7rem}.empty-workspace .eyebrow{font-size:.6875rem}.project-footer{margin-top:30px}}@media(prefers-reduced-motion:no-preference){button{transition:background .15s,color .15s}.auth-box,.project-view{animation:appear .25s ease-out}@keyframes appear{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}}
+diff --git a/schema.sql b/schema.sql
+new file mode 100644
+index 0000000..c191923
+--- /dev/null
++++ b/schema.sql
+@@ -0,0 +1,46 @@
++CREATE TABLE IF NOT EXISTS users (
++  id TEXT PRIMARY KEY,
++  email TEXT NOT NULL UNIQUE,
++  password_hash TEXT NOT NULL
++);
++
++CREATE TABLE IF NOT EXISTS sessions (
++  token_hash TEXT PRIMARY KEY,
++  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE
++);
++CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
++
++CREATE TABLE IF NOT EXISTS projects (
++  id TEXT PRIMARY KEY,
++  name TEXT NOT NULL,
++  owner_id TEXT NOT NULL REFERENCES users(id),
++  sequence BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE
++);
++CREATE INDEX IF NOT EXISTS projects_owner_idx ON projects(owner_id);
++
++CREATE TABLE IF NOT EXISTS project_members (
++  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
++  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++  PRIMARY KEY (project_id, user_id)
++);
++CREATE INDEX IF NOT EXISTS project_members_user_idx ON project_members(user_id);
++
++CREATE TABLE IF NOT EXISTS tasks (
++  id TEXT PRIMARY KEY,
++  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
++  title TEXT NOT NULL,
++  done BOOLEAN NOT NULL DEFAULT FALSE,
++  due_on DATE,
++  created_by TEXT NOT NULL REFERENCES users(id),
++  sequence BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE
++);
++CREATE INDEX IF NOT EXISTS tasks_project_sequence_idx ON tasks(project_id, sequence);
++
++-- Opaque, server-issued cursors remain valid across server restarts.
++CREATE TABLE IF NOT EXISTS task_cursors (
++  token TEXT PRIMARY KEY,
++  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
++  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++  done_filter BOOLEAN,
++  after_sequence BIGINT NOT NULL
++);
+diff --git a/server.js b/server.js
+new file mode 100644
+index 0000000..357741e
+--- /dev/null
++++ b/server.js
+@@ -0,0 +1,30 @@
++import { createApplication } from './app.js';
++
++const app = await createApplication();
++const port = Number(process.env.PORT || 3000);
++
++try {
++  await new Promise((resolve, reject) => {
++    app.server.once('error', reject);
++    app.server.listen(port, '127.0.0.1', resolve);
++  });
++  console.log(`Team tasks is running at http://127.0.0.1:${app.server.address().port}`);
++} catch (error) {
++  console.error('Could not start Team tasks:', error);
++  await app.close();
++  process.exitCode = 1;
++}
++
++let stopping = false;
++async function shutdown() {
++  if (stopping) return;
++  stopping = true;
++  try {
++    await app.close();
++  } catch (error) {
++    console.error('Could not close Team tasks:', error);
++    process.exitCode = 1;
++  }
++}
++process.once('SIGINT', shutdown);
++process.once('SIGTERM', shutdown);
+diff --git a/test/integration.test.js b/test/integration.test.js
+new file mode 100644
+index 0000000..cdf0c7a
+--- /dev/null
++++ b/test/integration.test.js
+@@ -0,0 +1,323 @@
++import { after, before, test } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtemp, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { createApplication } from '../app.js';
++
++let app;
++let base;
++let directory;
++const password = 'a strong password';
++const users = {};
++
++async function request(path, { method = 'GET', token, body, raw, headers = {} } = {}, origin = base) {
++  const response = await fetch(`${origin}${path}`, {
++    method,
++    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body !== undefined || raw !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
++    body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
++  });
++  const text = await response.text();
++  return { status: response.status, data: text ? JSON.parse(text) : null, headers: response.headers, text };
++}
++
++function expect(result, status, data) {
++  assert.equal(result.status, status, result.text);
++  if (data !== undefined) assert.deepEqual(result.data, data);
++  if (status !== 204) assert.match(result.headers.get('content-type'), /application\/json/);
++  return result.data;
++}
++
++async function error(path, options, status, code) {
++  expect(await request(path, options), status, { error: code });
++}
++
++async function listen(application) {
++  await new Promise((resolve) => application.server.listen(0, '127.0.0.1', resolve));
++  return `http://127.0.0.1:${application.server.address().port}`;
++}
++
++async function project(name = 'A project', token = users.owner.token) {
++  return expect(await request('/api/projects', { method: 'POST', token, body: { name } }), 201);
++}
++
++async function task(projectId, body = { title: 'A task' }, token = users.owner.token) {
++  return expect(await request(`/api/projects/${projectId}/tasks`, { method: 'POST', token, body }), 201);
++}
++
++async function addMember(projectId, user = users.member) {
++  return expect(await request(`/api/projects/${projectId}/members`, {
++    method: 'POST', token: users.owner.token, body: { email: user.email },
++  }), 201);
++}
++
++before(async () => {
++  directory = await mkdtemp(join(tmpdir(), 'team-tasks-tests-'));
++  app = await createApplication({ dataDir: join(directory, 'main') });
++  base = await listen(app);
++  for (const name of ['owner', 'member', 'other', 'outsider']) {
++    const user = expect(await request('/api/signup', { method: 'POST', body: { email: `${name}@example.com`, password } }), 201);
++    const login = expect(await request('/api/login', { method: 'POST', body: { email: user.email, password } }), 200);
++    users[name] = { ...user, token: login.token };
++  }
++});
++
++after(async () => {
++  await app?.close();
++  if (directory) await rm(directory, { recursive: true, force: true });
++});
++
++test('serves the web page and its local assets; unknown routes return JSON', async () => {
++  const response = await fetch(`${base}/`);
++  assert.equal(response.status, 200);
++  assert.match(response.headers.get('content-type'), /^text\/html/);
++  const html = await response.text();
++  assert.match(html, /id="signup-form"/);
++  assert.match(html, /id="signin-form"/);
++  assert.match(html, /id="project-form"/);
++  for (const asset of ['/styles.css', '/app.js']) assert.equal((await fetch(`${base}${asset}`)).status, 200);
++  await error('/api/unknown', {}, 404, 'not_found');
++  await error('/missing', {}, 404, 'not_found');
++  await error('/api/projects', { method: 'PUT', token: users.owner.token }, 404, 'not_found');
++});
++
++test('signup normalizes emails, stores no plaintext password, and rejects duplicates', async () => {
++  const body = { email: '  Normalized@Example.COM  ', password };
++  const user = expect(await request('/api/signup', { method: 'POST', body }), 201);
++  assert.equal(typeof user.id, 'string');
++  assert.deepEqual(Object.keys(user).sort(), ['email', 'id']);
++  assert.equal(user.email, 'normalized@example.com');
++  await error('/api/signup', { method: 'POST', body: { ...body, email: 'NORMALIZED@example.com' } }, 409, 'email_taken');
++  const { rows } = await app.db.query('SELECT password_hash FROM users WHERE id = $1', [user.id]);
++  assert.notEqual(rows[0].password_hash, password);
++  assert.ok(!rows[0].password_hash.includes(password));
++  const login = expect(await request('/api/login', { method: 'POST', body }), 200);
++  expect(await request('/api/me', { token: login.token }), 200, user);
++});
++
++test('signup validates email and password types and boundary lengths', async () => {
++  for (const email of [undefined, null, true, 4, {}, [], '', '  ', '@example.com', 'a@example', 'a@@example.com', `${'x'.repeat(243)}@example.com`]) {
++    await error('/api/signup', { method: 'POST', body: { email, password } }, 400, 'invalid_email');
++  }
++  for (const bad of [undefined, null, false, 1234567890, [], {}, '', '123456789', 'x'.repeat(201)]) {
++    await error('/api/signup', { method: 'POST', body: { email: 'valid@example.com', password: bad } }, 400, 'invalid_password');
++  }
++  for (const length of [10, 200]) {
++    expect(await request('/api/signup', { method: 'POST', body: { email: `length${length}@example.com`, password: 'x'.repeat(length) } }), 201);
++  }
++  const email254 = `${'x'.repeat(242)}@example.com`;
++  assert.equal(email254.length, 254);
++  expect(await request('/api/signup', { method: 'POST', body: { email: email254, password } }), 201);
++});
++
++test('login failures, malformed JSON and malformed tokens use the specified errors', async () => {
++  for (const body of [{}, null, [], { email: 'missing@example.com', password }, { email: users.owner.email, password: 'incorrect password' }, { email: users.owner.email, password: 42 }]) {
++    await error('/api/login', { method: 'POST', body }, 401, 'invalid_credentials');
++  }
++  await error('/api/signup', { method: 'POST', raw: '{"email":' }, 400, 'invalid_json');
++  await error('/api/projects', { method: 'POST', raw: 'not json', token: users.owner.token }, 400, 'invalid_json');
++  for (const authorization of ['', 'Bearer', 'Basic abc', 'Bearer unknown', 'Bearer a b', 'Bearer null']) {
++    await error('/api/me', { headers: { Authorization: authorization } }, 401, 'unauthorized');
++  }
++  for (const [path, method] of [['/api/projects', 'GET'], ['/api/projects', 'POST'], ['/api/logout', 'POST'], ['/api/projects/absent/members', 'POST'], ['/api/projects/absent/tasks', 'GET'], ['/api/projects/absent/tasks', 'POST'], ['/api/tasks/absent', 'PATCH'], ['/api/tasks/absent', 'DELETE']]) {
++    await error(path, { method }, 401, 'unauthorized');
++  }
++});
++
++test('logout invalidates only its own session', async () => {
++  const first = expect(await request('/api/login', { method: 'POST', body: { email: users.owner.email, password } }), 200);
++  const second = expect(await request('/api/login', { method: 'POST', body: { email: users.owner.email, password } }), 200);
++  assert.notEqual(first.token, second.token);
++  expect(await request('/api/logout', { method: 'POST', token: first.token }), 204, null);
++  await error('/api/me', { token: first.token }, 401, 'unauthorized');
++  await error('/api/logout', { method: 'POST', token: first.token }, 401, 'unauthorized');
++  expect(await request('/api/me', { token: second.token }), 200, { id: users.owner.id, email: users.owner.email });
++});
++
++test('projects validate names, trim them and list visible projects oldest first', async () => {
++  for (const name of [undefined, null, false, 1, {}, [], '', '   ', 'x'.repeat(101)]) {
++    await error('/api/projects', { method: 'POST', token: users.owner.token, body: { name } }, 400, 'invalid_name');
++  }
++  const first = await project('  First project  ');
++  assert.deepEqual(first, { id: first.id, name: 'First project', ownerId: users.owner.id, role: 'owner' });
++  const second = await project('x'.repeat(100));
++  await addMember(second.id);
++  const own = expect(await request('/api/projects', { token: users.owner.token }), 200).items;
++  assert.ok(own.findIndex((p) => p.id === first.id) < own.findIndex((p) => p.id === second.id));
++  const member = expect(await request('/api/projects', { token: users.member.token }), 200).items;
++  assert.deepEqual(member, [{ ...second, role: 'member' }]);
++  expect(await request('/api/projects', { token: users.outsider.token }), 200, { items: [] });
++});
++
++test('only owners add existing users; inaccessible projects stay hidden', async () => {
++  const p = await project();
++  await error(`/api/projects/${p.id}/members`, { method: 'POST', token: users.outsider.token, body: { email: users.member.email } }, 404, 'not_found');
++  await error('/api/projects/absent/members', { method: 'POST', token: users.owner.token, body: { email: users.member.email } }, 404, 'not_found');
++  await error(`/api/projects/${p.id}/members`, { method: 'POST', token: users.owner.token, body: { email: 'missing@example.com' } }, 404, 'user_not_found');
++  await error(`/api/projects/${p.id}/members`, { method: 'POST', token: users.owner.token, body: { email: users.owner.email } }, 409, 'already_member');
++  expect(await request(`/api/projects/${p.id}/members`, { method: 'POST', token: users.owner.token, body: { email: '  MEMBER@EXAMPLE.COM ' } }), 201, { userId: users.member.id, email: users.member.email, role: 'member' });
++  await error(`/api/projects/${p.id}/members`, { method: 'POST', token: users.owner.token, body: { email: users.member.email } }, 409, 'already_member');
++  await error(`/api/projects/${p.id}/members`, { method: 'POST', token: users.member.token, body: { email: users.other.email } }, 403, 'forbidden');
++});
++
++test('tasks validate titles and real calendar dates without coercion', async () => {
++  const p = await project();
++  const path = `/api/projects/${p.id}/tasks`;
++  for (const title of [undefined, null, true, 42, {}, [], '', '   ', 'x'.repeat(201)]) {
++    await error(path, { method: 'POST', token: users.owner.token, body: { title } }, 400, 'invalid_title');
++  }
++  for (const dueOn of ['', 20260101, false, {}, [], '2025-2-03', '2025-02-3', '2025-02-29', '1900-02-29', '2024-02-30', '2024-04-31', '2024-00-01', '2024-13-01', '2024-01-00', '0000-01-01', '2024-01-01T00:00:00Z', ' 2024-01-01']) {
++    await error(path, { method: 'POST', token: users.owner.token, body: { title: 'Valid', dueOn } }, 400, 'invalid_due_on');
++  }
++  for (const dueOn of [undefined, null, '2024-02-29', '2000-02-29', '0001-01-01', '9999-12-31']) {
++    const created = await task(p.id, { title: '  A task  ', ...(dueOn === undefined ? {} : { dueOn }) });
++    assert.deepEqual(created, { id: created.id, projectId: p.id, title: 'A task', done: false, dueOn: dueOn ?? null, createdBy: users.owner.id });
++  }
++  await task(p.id, { title: 'x'.repeat(200) });
++});
++
++test('members create and edit tasks; outsiders cannot read or mutate them', async () => {
++  const p = await project();
++  await addMember(p.id);
++  const created = await task(p.id, { title: 'By a member', dueOn: '2026-12-31' }, users.member.token);
++  assert.equal(created.createdBy, users.member.id);
++  const path = `/api/tasks/${created.id}`;
++  expect(await request(path, { method: 'PATCH', token: users.owner.token, body: { title: '  Updated title  ', done: true, dueOn: null } }), 200, { ...created, title: 'Updated title', done: true, dueOn: null });
++  expect(await request(path, { method: 'PATCH', token: users.member.token, body: { done: false } }), 200, { ...created, title: 'Updated title', dueOn: null });
++  for (const [body, code] of [[{ title: '' }, 'invalid_title'], [{ done: 'true' }, 'invalid_done'], [{ done: 1 }, 'invalid_done'], [{ done: null }, 'invalid_done'], [{ dueOn: '2026-02-29' }, 'invalid_due_on'], [{ title: 'Attempt', surprise: true }, 'unknown_field'], [{ projectId: 'other' }, 'unknown_field'], [{ createdBy: 'other' }, 'unknown_field'], [{ id: 'other' }, 'unknown_field']]) {
++    await error(path, { method: 'PATCH', token: users.member.token, body }, 400, code);
++  }
++  expect(await request(path, { method: 'PATCH', token: users.member.token, body: {} }), 200, { ...created, title: 'Updated title', dueOn: null });
++  for (const method of ['PATCH', 'DELETE']) {
++    await error(path, { method, token: users.outsider.token, ...(method === 'PATCH' ? { body: { done: true } } : {}) }, 404, 'not_found');
++    await error('/api/tasks/missing', { method, token: users.owner.token }, 404, 'not_found');
++  }
++  for (const method of ['GET', 'POST']) {
++    await error(`/api/projects/${p.id}/tasks`, { method, token: users.outsider.token, ...(method === 'POST' ? { body: { title: 'Hidden' } } : {}) }, 404, 'not_found');
++    await error('/api/projects/missing/tasks', { method, token: users.owner.token }, 404, 'not_found');
++  }
++});
++
++test('only the project owner or task creator can delete a task', async () => {
++  const p = await project();
++  await addMember(p.id);
++  await addMember(p.id, users.other);
++  const created = await task(p.id, { title: 'Member task' }, users.member.token);
++  await error(`/api/tasks/${created.id}`, { method: 'DELETE', token: users.other.token }, 403, 'forbidden');
++  expect(await request(`/api/tasks/${created.id}`, { method: 'DELETE', token: users.member.token }), 204, null);
++  await error(`/api/tasks/${created.id}`, { method: 'DELETE', token: users.member.token }, 404, 'not_found');
++  const another = await task(p.id, { title: 'Another member task' }, users.member.token);
++  expect(await request(`/api/tasks/${another.id}`, { method: 'DELETE', token: users.owner.token }), 204, null);
++});
++
++test('pagination is oldest first, has correct last-page cursors and respects filters', async () => {
++  const p = await project();
++  const tasks = [];
++  for (let i = 0; i < 25; i++) tasks.push(await task(p.id, { title: `Task ${i}` }));
++  const path = `/api/projects/${p.id}/tasks`;
++  const first = expect(await request(path, { token: users.owner.token }), 200);
++  assert.deepEqual(first.items, tasks.slice(0, 20));
++  assert.equal(typeof first.nextCursor, 'string');
++  const second = expect(await request(`${path}?cursor=${encodeURIComponent(first.nextCursor)}`, { token: users.owner.token }), 200);
++  assert.deepEqual(second, { items: tasks.slice(20), nextCursor: null });
++  const all = expect(await request(`${path}?limit=100`, { token: users.owner.token }), 200);
++  assert.deepEqual(all, { items: tasks, nextCursor: null });
++  const small = expect(await request(`${path}?limit=1`, { token: users.owner.token }), 200);
++  assert.deepEqual(small.items, [tasks[0]]);
++  for (const index of [1, 5, 10]) expect(await request(`/api/tasks/${tasks[index].id}`, { method: 'PATCH', token: users.owner.token, body: { done: true } }), 200);
++  const done = expect(await request(`${path}?done=true&limit=2`, { token: users.owner.token }), 200);
++  assert.deepEqual(done.items.map((t) => t.id), [tasks[1].id, tasks[5].id]);
++  const last = expect(await request(`${path}?done=true&limit=2&cursor=${done.nextCursor}`, { token: users.owner.token }), 200);
++  assert.deepEqual(last.items.map((t) => t.id), [tasks[10].id]);
++  assert.equal(last.nextCursor, null);
++  const open = expect(await request(`${path}?done=false&limit=100`, { token: users.owner.token }), 200);
++  assert.equal(open.items.length, 22);
++  assert.ok(open.items.every((t) => t.done === false));
++});
++
++test('default pagination returns every task once in creation order across numeric digit boundaries', async (t) => {
++  const isolated = await createApplication({ dataDir: join(directory, 'pagination') });
++  t.after(() => isolated.close());
++  const origin = await listen(isolated);
++  const call = (path, options) => request(path, options, origin);
++  const credentials = { email: 'pagination@example.com', password };
++  expect(await call('/api/signup', { method: 'POST', body: credentials }), 201);
++  const { token } = expect(await call('/api/login', { method: 'POST', body: credentials }), 200);
++  const p = expect(await call('/api/projects', { method: 'POST', token, body: { name: 'Pagination regression' } }), 201);
++  const path = `/api/projects/${p.id}/tasks`;
++  const tasks = [];
++
++  for (const total of [45, 105]) {
++    while (tasks.length < total) {
++      tasks.push(expect(await call(path, {
++        method: 'POST', token, body: { title: `Task ${tasks.length + 1}` },
++      }), 201));
++    }
++
++    const collected = [];
++    const sizes = [];
++    let cursor = null;
++    do {
++      const page = expect(await call(cursor ? `${path}?cursor=${encodeURIComponent(cursor)}` : path, { token }), 200);
++      assert.deepEqual(page.items, tasks.slice(collected.length, collected.length + 20));
++      sizes.push(page.items.length);
++      collected.push(...page.items);
++      cursor = page.nextCursor;
++      assert.equal(typeof cursor === 'string' && cursor.length > 0, collected.length < total);
++      if (collected.length >= total) assert.equal(cursor, null);
++    } while (cursor !== null);
++
++    assert.deepEqual(sizes, total === 45 ? [20, 20, 5] : [20, 20, 20, 20, 20, 5]);
++    assert.deepEqual(collected, tasks);
++    assert.equal(new Set(collected.map((task) => task.id)).size, total);
++  }
++});
++
++test('query parameters reject invalid values and cursors cannot be forged or transplanted', async () => {
++  const p = await project();
++  const path = `/api/projects/${p.id}/tasks`;
++  expect(await request(path, { token: users.owner.token }), 200, { items: [], nextCursor: null });
++  for (const value of ['', 'TRUE', '1', 'yes', 'null']) await error(`${path}?done=${value}`, { token: users.owner.token }, 400, 'invalid_done');
++  for (const value of ['', '0', '101', '-1', '1.5', 'abc', '1e2', 'Infinity', 'NaN', '2%20']) await error(`${path}?limit=${value}`, { token: users.owner.token }, 400, 'invalid_limit');
++  await error(`${path}?done=true&done=false`, { token: users.owner.token }, 400, 'invalid_done');
++  await error(`${path}?limit=1&limit=2`, { token: users.owner.token }, 400, 'invalid_limit');
++  for (const value of ['', 'garbage', 'eyJvZmZzZXQiOjB9', '%27%20OR%201=1--']) await error(`${path}?cursor=${value}`, { token: users.owner.token }, 400, 'invalid_cursor');
++  await task(p.id);
++  await task(p.id);
++  const page = expect(await request(`${path}?limit=1`, { token: users.owner.token }), 200);
++  await error(`${path}?cursor=${page.nextCursor}x`, { token: users.owner.token }, 400, 'invalid_cursor');
++  await error(`${path}?done=false&cursor=${page.nextCursor}`, { token: users.owner.token }, 400, 'invalid_cursor');
++  const other = await project();
++  await error(`/api/projects/${other.id}/tasks?cursor=${page.nextCursor}`, { token: users.owner.token }, 400, 'invalid_cursor');
++  await error(`${path}?cursor=a&cursor=b`, { token: users.owner.token }, 400, 'invalid_cursor');
++});
++
++test('users, sessions, membership, tasks and cursors survive a database restart', async (t) => {
++  const dataDir = join(directory, 'persistent');
++  let persistent = await createApplication({ dataDir });
++  t.after(async () => { await persistent.close(); });
++  let origin = await listen(persistent);
++  const call = (path, options) => request(path, options, origin);
++  const user = expect(await call('/api/signup', { method: 'POST', body: { email: 'persist@example.com', password } }), 201);
++  expect(await call('/api/signup', { method: 'POST', body: { email: 'peer@example.com', password } }), 201);
++  const { token } = expect(await call('/api/login', { method: 'POST', body: { email: user.email, password } }), 200);
++  const peer = expect(await call('/api/login', { method: 'POST', body: { email: 'peer@example.com', password } }), 200);
++  const p = expect(await call('/api/projects', { method: 'POST', token, body: { name: 'Persistent project' } }), 201);
++  expect(await call(`/api/projects/${p.id}/members`, { method: 'POST', token, body: { email: 'peer@example.com' } }), 201);
++  const first = expect(await call(`/api/projects/${p.id}/tasks`, { method: 'POST', token, body: { title: 'First', dueOn: '2028-02-29' } }), 201);
++  const second = expect(await call(`/api/projects/${p.id}/tasks`, { method: 'POST', token, body: { title: 'Second' } }), 201);
++  const page = expect(await call(`/api/projects/${p.id}/tasks?limit=1`, { token }), 200);
++  assert.deepEqual(page.items, [first]);
++  await persistent.close();
++  persistent = await createApplication({ dataDir });
++  origin = await listen(persistent);
++  expect(await call('/api/me', { token }), 200, user);
++  expect(await call('/api/projects', { token: peer.token }), 200, { items: [{ ...p, role: 'member' }] });
++  expect(await call(`/api/projects/${p.id}/tasks?cursor=${page.nextCursor}`, { token }), 200, { items: [second], nextCursor: null });
++  expect(await call('/api/login', { method: 'POST', body: { email: user.email, password } }), 200);
++  expect(await call('/api/logout', { method: 'POST', token }), 204, null);
++  await persistent.close();
++  persistent = await createApplication({ dataDir });
++  origin = await listen(persistent);
++  expect(await call('/api/me', { token }), 401, { error: 'unauthorized' });
++});
